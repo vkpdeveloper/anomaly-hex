@@ -1,13 +1,13 @@
 ---
 name: hex-annotate
-description: Read Hex Annotate screen captures, where someone recorded their screen while talking, clicking, and drawing red marks on it. Use whenever a message names or attaches a .scrawl bundle, a capture’s summary.md, contact-sheet.png, or frames/, when the user says "look at my capture" or refers to something they just recorded or drew, or when you need `hex annotate` to inspect a capture, list its marks, zoom into a moment, or pull frames. It also applies when a message starts with a `[hex-annotate …]` header, or the older `[scrawl …]` header from earlier versions.
+description: Read Hex Annotate screen captures, where someone recorded their screen while talking, clicking, and drawing red marks on it. Use whenever a message names or attaches a .hexannotation or legacy .scrawl bundle, a capture’s summary.md, contact-sheet.png, or frames/, when the user says "look at my capture" or refers to something they just recorded or drew, or when you need `hex annotate` to inspect a capture, list its marks, zoom into a moment, or pull frames. It also applies when a message starts with a `[hex-annotate …]` header, or the older `[scrawl …]` header from earlier versions.
 license: MIT
 ---
 
 # Hex captures
 
 Hex's Annotate records someone's screen, their voice, clicks, and red ink, and
-packs the result into a `.scrawl` folder (a bundle). They sent it to show you a
+packs the result into a `.hexannotation` package (or an older `.scrawl` bundle). They sent it to show you a
 problem instead of describing it, so the capture is the bug report. Read it
 closely before you answer, and don't ask them to explain again what the capture
 already shows. If something is unclear, look closer with `hex annotate zoom` first.
@@ -43,7 +43,7 @@ into its `zoom/` folder.
 2. `summary.md` names what was recorded, its length, and one line per
    keyframe: `#3 (0:10) [clicked "New tab"] "…"`. `⚑` marks a moment the
    person flagged on purpose, and `⟨Name⟩` a new screen an app reported.
-3. `scrawl.json` is the full manifest: keyframes, `marks` with shape and box,
+3. `annotation.json` (`{"formatVersion":1,"annotation":{…}}`, or `scrawl.json` in older bundles) is the full manifest: keyframes, `marks` with shape and box,
    `events`, `transcript.words` with times, the app `context`, and `autocrop`.
    Speech recognition mishears names and code terms, so trust the screen when
    the two disagree.
@@ -65,19 +65,20 @@ Answer with the moments named the way the summary names them, as in
 ## hex annotate
 
 `inspect`, `zoom`, and `frames` take the bundle as their first argument: a
-bundle name (`1792933491953.scrawl`, extension optional), a path, or `latest`
-(the default) for the newest capture in Hex's captures folder. `skill` takes
+bundle name (`1792933491953-….hexannotation` or `1792933491953.scrawl`, extension optional), a path, or `latest`
+(the default) for the newest capture in Hex's annotations folder. `skill` takes
 no argument.
 
 ```sh
 hex annotate inspect <capture>             # summary.md
 hex annotate inspect <capture> --marks     # one line per mark
-hex annotate inspect <capture> --json      # scrawl.json, pretty
+hex annotate inspect <capture> --json      # annotation.json (or scrawl.json), pretty
 hex annotate zoom <capture> --at 0:21      # a sheet of frames around a moment
 hex annotate zoom <capture> --at "the width changes"   # …or a phrase from it
 hex annotate zoom <capture> --mark 2       # …or one mark, drawn whole
 hex annotate zoom <capture> --mark 1 --frame 4         # ✎① of keyframe #4
 hex annotate frames <capture> --from 0:04 --to 0:06 --fps 4
+hex annotate zoom <capture> --at 0:21 --json             # zoom or frames as JSON
 hex annotate skill                         # this guide, from the installed Hex
 ```
 
@@ -94,7 +95,9 @@ ambiguous.
 Use `zoom` when the problem is motion (an animation, a jump, a flicker) or
 happens between keyframes, or when you can't tell what a mark points at. It
 writes a dense contact sheet of frames around the moment into
-`<bundle>/zoom/zoom-<from>-<to>.png` and prints:
+`<bundle>/zoom/zoom-<from>-<to>.png` (with `--frames 1`,
+`zoom-<from>-<to>-at-<ms>.png`, so single frames at different moments don't
+replace each other) and prints:
 
 ```text
 …/captures/1792933491953.scrawl/zoom/zoom-9500-11500.png
@@ -121,6 +124,11 @@ the whole screen instead of the bundle's auto-crop. `--at` takes a time
 mark's number from the summary or its id (`m2`), and `--frame` says which
 keyframe's `✎①` the number counts when several have one.
 
+`--json` prints the same as one JSON object instead: `path`, `from_ms`,
+`to_ms`, `cells` (`index`, `time_ms`, `time`), `said` (empty when nothing
+was said), and `mark` (the mark as `inspect --marks --json` gives it, or
+`null` for `--at`).
+
 ### frames
 
 Extracts one plain PNG per frame across a time range, at `--fps` frames a
@@ -131,7 +139,8 @@ are too small to read. The range must not end before it starts, `--to` is
 clamped to the recording's length, and one call writes at most 240 frames;
 narrow the range or lower `--fps`. Without a video, or over an empty range, it
 prints the bundle's existing keyframe PNGs in `frames/` that fall in the range
-instead.
+instead. `--json` prints `{"from_ms", "to_ms", "fps", "paths"}` instead, with
+the range after clamping.
 
 ### Leaving the bundle as it is
 
@@ -139,6 +148,35 @@ instead.
 there replaces the frames it generated. Leave every other file and folder in
 the bundle alone: Hex and Scrawl manage them, and retention removes the video
 and audio after a while.
+
+## Where captures go
+
+Hex routes a finished capture to an OpenCode session from what it can see, and
+`hex annotate route` explains that decision without sending anything:
+
+```sh
+hex annotate route latest
+hex annotate route --url http://myapp.localhost:1355/board   # no capture needed
+hex annotate route --url http://myapp.localhost:1355/board --json
+```
+
+Read the output top to bottom. `URL` is the page; `Proxy` names a local dev
+proxy route (`portless` or Nexus) and the app process behind it; `Listener` is
+the project folder that process runs in (`listener_dir`); `Rule` is the saved `routing.sites`
+rule covering the page, if any; `Clues`, `Sessions`, and `Decision` show what
+was weighed and why.
+
+- A `*.localhost` page (`myapp.localhost:1355`) can be saved as a
+  port-agnostic `myapp.localhost` rule to a project folder or a session.
+- Plain `localhost` and loopback IPs never teach a rule: any project can run
+  there.
+- A page can name its session with `<meta name="opencode-session"
+  content="ses_…">` or a `.opencode-session` file in the folder it serves.
+- `portless` and Nexus put every app behind one proxy port; Hex reads their
+  `routes.json` to find the app behind the page, and ignores a stale process.
+- If a capture went to the wrong session, run `hex annotate route latest`,
+  fix the page marker or add an `Always…` rule, then record again. Routing
+  never rewrites a capture.
 
 ## When the CLI isn't there
 

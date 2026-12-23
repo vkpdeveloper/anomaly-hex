@@ -3,6 +3,26 @@
 Labs › Phone dictation lets Hex for Android (`android/`) dictate with this
 computer's model. The phone records and the computer transcribes; no model
 runs on the phone. Server: [`src/local_api/phone.rs`](../src/local_api/phone.rs).
+What the keyboard itself does is in [`android/README.md`](../android/README.md).
+
+## On the computer
+
+The lab is off by default, on every OS (`labs.phone_dictation`). The app serves
+the relay while it is on; a CLI process never does.
+
+```ts
+Port -> labs.phone_dictation_port, 1024 to 65535; blank or 0 is automatic: the port
+│   it got last time, else 47213, else a random free one in 47300..48900
+Pairing code -> 12 Crockford base32 characters, shown XXXX-XXXX-XXXX; New code
+│   replaces it, and every phone pairs again
+Both -> remembered in <Application Support>/hex/phone-dictation.json (0600)
+Addresses -> this computer's Tailscale, then LAN IPv4 addresses, reread every 5 s
+LAN advert -> `_hex-phone._tcp` over IPv4, never on the Tailscale interface; if it
+│   can't start, a phone can still be added by address
+A saved custom model that can't run -> the model dictation runs in its place
+```
+
+Its card in Labs shows the addresses, the code (Copy, New code), and the port.
 
 ## Finding the computer
 
@@ -28,7 +48,7 @@ A recording that reaches the 16 MiB upload limit (about 8.7 minutes) -> stops
 
 ## API
 
-Plain HTTP/1.1 on the port Settings shows (default 47213). Every request
+Plain HTTP/1.1 on the port the card shows. Every request
 carries `Authorization: Bearer <code>`: the pairing code, case, spaces,
 and dashes ignored, `O` read as `0`, `I` and `L` as `1`. A missing or wrong
 code answers `401 {"code":"wrong-code"}` after 400 ms. Peers outside
@@ -39,8 +59,8 @@ accept.
 
 ```json
 {"app": "hex", "version": "2.4.0", "name": "studio", "port": 47213,
- "routes": [{"kind": "tailscale", "host": "100.101.102.103"},
-            {"kind": "lan", "host": "192.168.1.20"}],
+ "routes": [{"kind": "tailscale", "host": "100.x.y.z"},
+            {"kind": "lan", "host": "192.168.x.y"}],
  "model": "Parakeet Unified English"}
 ```
 
@@ -89,9 +109,8 @@ the phone's language instead of "auto" (English drops filler words); a
 language set here always wins. The reply's `language` is still this
 computer's setting. The keyboard shapes the text (a capital the model gave the
 first word mid-sentence) with the language the reply names, and leaves the
-text as it came when that is "auto" or missing. For Hindi typed in Latin letters, set this computer's
-language to Hindi (a model that writes Hindi, such as Qwen3-ASR 0.6B) and
-turn on Labs › Hindi in Latin letters.
+text as it came when that is "auto" or missing. For Hindi, see
+[Hindi in Latin letters](#hindi-in-latin-letters).
 
 `GET /phone/v1/words`: the words the phone's keyboard starts from (Hex for
 Android › Keyboard › Learn from Hex history, on by default, fetched at most
@@ -101,7 +120,7 @@ this computer's History, within its retention, never a dictation itself
 never cross a sentence or clause mark, and are sent only when seen twice.
 
 ```json
-{"words": [["Vaibhav", 12], ["the", 9]], "pairs": [["the", "build", 3]],
+{"words": [["Hex", 12], ["the", 9]], "pairs": [["the", "build", 3]],
  "vocabulary": ["Raunak", "OpenCode"]}
 ```
 
@@ -125,13 +144,13 @@ the next dictation gets those words right (`phone::corrections`).
 
 `baseline` is the field's text around the insertion as dictated, `inserted`
 the dictated words, `edited` the same text after the fix. The computer
-decides what the fix taught with the rule behind Labs › Learn from
-corrections on macOS (`correction_terms::learned_terms`: only names and
-casing the person put where dictated words were, at most five, none it
-already has) and adds them to Vocabulary through the same save as that lab
-(`correction_watch::save`), so Parakeet leans toward them from the next
-dictation. Labs › Phone dictation is the opt-in: Learn from corrections need
-not be on, and it works on every OS Phone dictation does. The text is
+decides what the fix taught with the rule behind Learn from corrections on
+macOS (`correction_terms::learned_terms`: only names and casing the person
+put where dictated words were, at most five, none it already has) and adds
+them to Vocabulary through the same save (`correction_watch::save`), so
+Parakeet leans toward them from the next dictation. Labs › Phone dictation
+is the opt-in: Learn from corrections need not be on, and it works on every
+OS Phone dictation does. The text is
 compared and dropped, never logged or stored; the log says only how many
 terms were learned.
 
@@ -187,6 +206,52 @@ it" stay text, and "send" alone never sends. Only a field whose enter key
 sends or goes (`IME_ACTION_SEND`, `IME_ACTION_GO`), never a password field;
 the rest of the dictation goes in first, nothing is sent if it didn't, and
 there is no undo. The floating button never sends.
+
+## Hindi in Latin letters
+
+Labs › Hindi in Latin letters (`labs.hinglish`, every OS, off by default)
+writes the Devanagari in a dictation the way Hindi is texted, with no model
+and no added wait: "क्या हाल है यार" becomes "kya haal hai yaar". It covers
+every dictation that runs the Output steps, on this computer or from a phone.
+Code: [`src/dictation/hinglish.rs`](../src/dictation/hinglish.rs).
+
+```ts
+Order -> first of the Output steps, so replacements, the OpenCode rewrite, and
+│   transformations read the spelling that gets pasted; a replacement
+│   ("accha" -> "acha") changes a spelling you don't like
+History -> final text and Paste Last in Latin letters; raw text as heard
+Unchanged -> Dictate without processing, typed text, live text, and meetings (a
+    meeting transcript stays in the script the model wrote)
+```
+
+Only Devanagari changes, whatever the dictation's language, so English words,
+numbers, and emoji in the same sentence stay. A short table holds common words
+no rule spells the chat way ("नहीं" "nahi", "हम" "hum") and English words heard
+in Devanagari ("टीम" "team"). Every other word is spelled by rule: silent
+vowels dropped, nasals by the letter after them, long vowels as people text
+them. Output is lowercase; a danda becomes a full stop, and Devanagari digits
+become ASCII ones.
+
+The model has to write Hindi, and the Parakeet models don't. Set the language
+to Hindi in General, or run
+`hex model use qwen3_asr06_b --language hi`: Qwen3-ASR 0.6B (about 850 MB) and
+Whisper large-v3-turbo (about 890 MB) both write it. On Auto, Whisper can
+write Hindi in Urdu script, which this leaves alone. A phone uses this
+computer's model and language. Marathi, Nepali, and other Devanagari text gets
+the same Hindi rules, and names or rare words can come out spelled another
+way; a replacement fixes either.
+
+## Checks
+
+- Relay: the tests in `src/local_api/phone.rs` and `src/local_api/phone/`, and
+  `blank_is_automatic_and_low_ports_are_refused` in
+  `src/rune_ui/phone_dictation.rs`. The card is the scene `mac-labs-phone`.
+- Hindi: the tests in `src/dictation/hinglish.rs`, and
+  `hindi_in_latin_letters_precedes_replacements_and_only_when_on` in
+  `src/dictation/processor.rs`. Two synthetic Hindi clips went through
+  Qwen3-ASR and then the rewrite by hand on a Mac; a real dictation with the
+  lab on hasn't been observed.
+- Phone: [`android-keyboard.md`](android-keyboard.md).
 
 ## Security
 

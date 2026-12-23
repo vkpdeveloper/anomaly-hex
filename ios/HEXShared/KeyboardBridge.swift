@@ -3,6 +3,7 @@ import Foundation
 nonisolated enum KeyboardDictationState: String, Codable, Sendable {
     case offline
     case ready
+    case starting
     case recording
     case transcribing
     case failed
@@ -79,6 +80,13 @@ nonisolated enum KeyboardLaunchRequest: Equatable, Sendable {
     /// Opens Settings › Dictation, where Translate what I say downloads its languages: the
     /// keyboard's note after a dictation went in as spoken.
     case translationSettings
+    /// Jumps through Hex to iOS Settings › Apps › Hex so Paste from Other Apps can be set to
+    /// Allow without hunting through Settings.
+    case pasteSettings
+    /// Opens Settings › Keyboard: the bar's Settings tool.
+    case keyboardSettings
+    /// Opens Hex at Home: the Hex key menu's Open Hex.
+    case home
     case startSession(requestedAt: TimeInterval?)
     case startRecording(
         jobID: String,
@@ -106,6 +114,12 @@ nonisolated enum KeyboardLaunchRequest: Equatable, Sendable {
             self = .setup
         case "/translation":
             self = .translationSettings
+        case "/paste-settings":
+            self = .pasteSettings
+        case "/settings":
+            self = .keyboardSettings
+        case "/home":
+            self = .home
         case "/start":
             self = .startSession(requestedAt: requestedAt)
         case "/record":
@@ -123,14 +137,14 @@ nonisolated enum KeyboardLaunchRequest: Equatable, Sendable {
     /// Opens a page of Hex, starting no session.
     var opensPage: Bool {
         switch self {
-        case .setup, .translationSettings: true
+        case .setup, .translationSettings, .pasteSettings, .keyboardSettings, .home: true
         case .startSession, .startRecording: false
         }
     }
 
     var requestedAt: TimeInterval? {
         switch self {
-        case .setup, .translationSettings:
+        case .setup, .translationSettings, .pasteSettings, .keyboardSettings, .home:
             nil
         case .startSession(let ts), .startRecording(_, let ts, _):
             ts
@@ -154,6 +168,15 @@ nonisolated enum KeyboardLaunchRequest: Equatable, Sendable {
 
         case .translationSettings:
             components.path = "/translation"
+
+        case .pasteSettings:
+            components.path = "/paste-settings"
+
+        case .keyboardSettings:
+            components.path = "/settings"
+
+        case .home:
+            components.path = "/home"
 
         case .startSession(let requestedAt):
             components.path = "/start"
@@ -204,6 +227,15 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
     /// When `message` was written (wall clock). The keyboard says it only for
     /// `messageShownFor` after that; nil (an earlier build's) reads as long past.
     let messageAt: TimeInterval?
+    // Optional on the wire so snapshots from an older app decode as false.
+    private let appDucking: Bool?
+    var appDucksOtherAudio: Bool { appDucking ?? false }
+
+    private enum CodingKeys: String, CodingKey {
+        case state, heartbeat, expiresAt, recordingStartedAt, audioLevel, loudnessDB, jobID
+        case resultID, resultExpiresAt, transcript, message, heard, stages, translationFailure, messageAt
+        case appDucking = "appDucksOtherAudio"
+    }
 
     init(
         state: KeyboardDictationState,
@@ -220,7 +252,8 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
         heard: String? = nil,
         stages: DictationStages? = nil,
         translationFailure: TranslationFailure? = nil,
-        messageAt: TimeInterval? = nil
+        messageAt: TimeInterval? = nil,
+        appDucksOtherAudio: Bool = false
     ) {
         self.state = state
         self.heartbeat = heartbeat
@@ -237,6 +270,7 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
         self.stages = stages
         self.translationFailure = translationFailure
         self.messageAt = messageAt
+        self.appDucking = appDucksOtherAudio
     }
 
     var effectiveLoudnessDB: Float {
@@ -257,7 +291,7 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
     func isAvailable(at now: TimeInterval) -> Bool {
         let heartbeatFresh = now - heartbeat < 3.0 && heartbeat > 0
         guard heartbeatFresh else { return false }
-        if state == .recording || state == .transcribing {
+        if state == .starting || state == .recording || state == .transcribing {
             return true
         }
         return expiresAt > now
@@ -291,7 +325,7 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
     /// A recording or transcription Hex stopped heartbeating for. Nothing will finish it, and
     /// a new keyboard process reads it the same way: the heartbeat is wall-clock time.
     func isOrphanedJob(at now: TimeInterval) -> Bool {
-        guard state == .recording || state == .transcribing else { return false }
+        guard state == .starting || state == .recording || state == .transcribing else { return false }
         return heartbeat <= 0 || now - heartbeat > Self.orphanedJobTimeout
     }
 
@@ -346,7 +380,8 @@ nonisolated struct KeyboardSnapshot: Codable, Equatable, Sendable {
             transcript: transcript,
             heard: heard,
             stages: stages,
-            translationFailure: translationFailure
+            translationFailure: translationFailure,
+            appDucksOtherAudio: appDucksOtherAudio
         )
     }
 
@@ -371,6 +406,8 @@ nonisolated struct KeyboardHeldDictation: Codable, Equatable, Sendable {
     /// The field it was started in (`UITextDocumentProxy.documentIdentifier`), when UIKit named it.
     let document: UUID?
     let finishedAt: TimeInterval
+    /// Where its recording stopped when the keyboard closed during it (`KeyboardInterruptedRecording`).
+    var stoppedAfter: TimeInterval? = nil
 
     /// How long after it finished it still goes straight into its own field.
     static let insertWindow: TimeInterval = 30
@@ -405,10 +442,22 @@ nonisolated enum KeyboardJobWatchdog {
     static let captureSilence: TimeInterval = 6
     /// Apple Speech takes seconds for a long dictation; this is far past any of them.
     static let transcription: TimeInterval = 120
+    /// How long a capture the page says another sound interrupted may wait to come back. A
+    /// notification's tone is a second or two and Siri reading one out a few more, and the page
+    /// then needs up to a second to resume and open the microphone again; a call or an alarm
+    /// outlasts this, and the dictation finishes with what was said, as it always did.
+    static let captureInterruption: TimeInterval = 15
 
-    /// `lastProgress`: the stage's start, or the capture's last audio.
-    static func isStalled(_ stage: Stage, lastProgress: TimeInterval, now: TimeInterval) -> Bool {
-        now - lastProgress > (stage == .recording ? captureSilence : transcription)
+    /// `lastProgress`: the stage's start, or the capture's last audio. `interruptedSince`: when
+    /// the page said its capture was interrupted, nil while it isn't; that wait is never quiet.
+    static func isStalled(
+        _ stage: Stage,
+        lastProgress: TimeInterval,
+        interruptedSince: TimeInterval? = nil,
+        now: TimeInterval
+    ) -> Bool {
+        if stage == .recording, let interruptedSince { return now - interruptedSince > captureInterruption }
+        return now - lastProgress > (stage == .recording ? captureSilence : transcription)
     }
 }
 
@@ -462,6 +511,13 @@ nonisolated enum KeyboardFullAccess: Equatable, Sendable {
 @MainActor
 struct KeyboardBridge {
     nonisolated static let appGroup = "group.anomaly.hex.mobile"
+    /// Single cached App Group UserDefaults handle across the app and keyboard extension,
+    /// avoiding repeated CFPreferences suite setup on hot paths and timer ticks.
+    nonisolated(unsafe) static let sharedDefaults: UserDefaults? = UserDefaults(suiteName: appGroup)
+
+    nonisolated static func defaults(suiteName: String) -> UserDefaults? {
+        suiteName == appGroup ? sharedDefaults : UserDefaults(suiteName: suiteName)
+    }
     /// Posted by the keyboard each time it reports Full Access (`recordFullAccess`).
     nonisolated static let fullAccessDarwinNotification = "anomaly.hex.mobile.keyboard.fullAccess"
     /// The keyboard's Darwin notification, forwarded on the main thread once
@@ -473,6 +529,7 @@ struct KeyboardBridge {
         static let modelInstalled = "model.installed"
         static let snapshot = "keyboard.snapshot"
         static let warmDuration = "settings.warmDuration"
+        static let warmDurationReviewed = "settings.warmDuration.reviewedForKeyboardDictation"
         static let style = "settings.dictationStyle"
         static let microphone = "settings.microphone"
         /// Before Settings › Microphone: true allowed Bluetooth microphones (Always use iPhone
@@ -487,13 +544,14 @@ struct KeyboardBridge {
         static let heldDictation = "keyboard.heldDictation"
         static let shownAt = "keyboard.shownAt"
         static let hiddenAt = "keyboard.hiddenAt"
+        static let successfulDictationCount = "successful_dictation_count"
     }
 
     private let defaults: UserDefaults?
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: Self.appGroup)) {
+    init(defaults: UserDefaults? = Self.sharedDefaults) {
         self.defaults = defaults
     }
 
@@ -526,16 +584,61 @@ struct KeyboardBridge {
         defaults?.set(installed, forKey: Key.modelInstalled)
     }
 
+    /// Keep mic warm as chosen, else what this iPhone needs: Off where the keyboard dictates by
+    /// itself, 15 minutes where Dictate opens Hex (`KeyboardSelfDictation`). Worked out on each
+    /// read, never stored, so it follows the keyboard.
     var warmDuration: WarmSessionDuration {
         get {
             guard let raw = defaults?.string(forKey: Key.warmDuration),
                   let parsed = WarmSessionDuration(rawValue: raw) else {
-                return .fifteenMinutes
+                return defaultWarmDuration()
             }
             return parsed
         }
         nonmutating set {
             defaults?.set(newValue.rawValue, forKey: Key.warmDuration)
+        }
+    }
+
+    /// Only a saved non-Off choice opts into warming when Hex opens.
+    var hasExplicitWarmDuration: Bool {
+        guard let raw = defaults?.string(forKey: Key.warmDuration),
+              let duration = WarmSessionDuration(rawValue: raw) else { return false }
+        return duration != .off
+    }
+
+    func defaultWarmDuration(
+        osMajorVersion: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+        now: Date = Date()
+    ) -> WarmSessionDuration {
+        keyboardDictatesItself(osMajorVersion: osMajorVersion, now: now) ? .off : .fifteenMinutes
+    }
+
+    /// The keyboard opened Hex for a dictation: it doesn't dictate by itself for now.
+    func noteKeyboardOpenedHex(now: Date = Date()) {
+        KeyboardSelfDictation(defaults: defaults).recordOpenedHex(at: now)
+    }
+
+    func keyboardDictatesItself(
+        osMajorVersion: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+        now: Date = Date()
+    ) -> Bool {
+        KeyboardSelfDictation(defaults: defaults).dictatesItself(osMajorVersion: osMajorVersion, now: now)
+    }
+
+    /// Once, on iOS 26 or later: a stored 15 minutes, which tapping the default to warm the mic
+    /// also stored, is taken for not chosen where the keyboard dictates by itself, so it reads
+    /// Off. Off, 5 minutes and 1 hour stay as chosen.
+    func reviewWarmDurationForKeyboardDictation(
+        osMajorVersion: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion,
+        now: Date = Date()
+    ) {
+        guard osMajorVersion >= KeyboardSelfDictation.firstVersion,
+              defaults?.bool(forKey: Key.warmDurationReviewed) == false else { return }
+        defaults?.set(true, forKey: Key.warmDurationReviewed)
+        if defaults?.string(forKey: Key.warmDuration) == WarmSessionDuration.fifteenMinutes.rawValue,
+           keyboardDictatesItself(osMajorVersion: osMajorVersion, now: now) {
+            defaults?.removeObject(forKey: Key.warmDuration)
         }
     }
 
@@ -717,6 +820,19 @@ struct KeyboardBridge {
             heartbeat: fullAccessOnReport?.at,
             now: now
         )
+    }
+
+    /// Total completed dictations with non-empty text across the keyboard and app.
+    /// Written silently by both targets; read only by the container app for review prompting.
+    var successfulDictationCount: Int {
+        defaults?.integer(forKey: Key.successfulDictationCount) ?? 0
+    }
+
+    @discardableResult
+    func recordSuccessfulDictation() -> Int {
+        let next = successfulDictationCount + 1
+        defaults?.set(next, forKey: Key.successfulDictationCount)
+        return next
     }
 
     func publish(_ snapshot: KeyboardSnapshot) {

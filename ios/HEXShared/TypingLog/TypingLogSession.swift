@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import UIKit
 
@@ -11,7 +12,7 @@ nonisolated struct TypingLogSettings {
 
     private let defaults: UserDefaults?
 
-    init(defaults: UserDefaults? = UserDefaults(suiteName: KeyboardBridge.appGroup)) {
+    init(defaults: UserDefaults? = KeyboardBridge.sharedDefaults) {
         self.defaults = defaults
     }
 
@@ -23,9 +24,9 @@ nonisolated struct TypingLogSettings {
     /// Set once `turnOffOnce()` has run; a later version turns it off again under a new key.
     static let turnedOffKey = "migrations.typingLogsOff.v1"
 
-    /// Once per App Group (Nov 2026): Record typing logs goes off for everyone who had it on,
-    /// so the bar's Logging mark goes. The logs already recorded stay, and so does the switch
-    /// in Settings › Privacy › Advanced, which turns it back on for good.
+    /// Once per App Group (Nov 2026): Record typing logs goes off for everyone who had it on.
+    /// The logs already recorded stay, and so does the switch in Settings › Privacy › Advanced,
+    /// which turns it back on for good.
     func turnOffOnce() {
         guard let defaults, !defaults.bool(forKey: Self.turnedOffKey) else { return }
         if isEnabled { isEnabled = false }
@@ -308,6 +309,33 @@ nonisolated struct TypingLogSessionInfo: Sendable {
             TypingLogField("inputMode", .text(inputMode)),
             TypingLogField("fullAccess", .bool(fullAccess)),
             TypingLogField("settings", .object(settings)),
+        ]
+    }
+
+    /// Instant process memory headroom in whole megabytes (`0` when unlimited, e.g. simulator).
+    static var availableMemoryMB: Int {
+        Int(os_proc_available_memory()) / TypingLMBudget.megabyte
+    }
+
+    /// Adaptive touch and Smart context autocorrect fields appended to `session_start.settings`.
+    static func adaptiveAndSmartContextSettings(
+        adaptiveTouch: Bool,
+        adaptiveTouchActive: Bool,
+        adaptiveTouchHitTest: Bool,
+        smartContextAutocorrect: Bool,
+        smartContextModelInstalled: Bool,
+        smartContextEligible: Bool,
+        smartContextStatus: KeyboardNeuralLM.Status,
+        keyboardAvailMB: Int = availableMemoryMB
+    ) -> [TypingLogField] {
+        [
+            TypingLogField("adaptiveTouch", .bool(adaptiveTouch)),
+            TypingLogField("adaptiveTouchActive", .bool(adaptiveTouchActive)),
+            TypingLogField("adaptiveTouchHitTest", .bool(adaptiveTouchHitTest)),
+            TypingLogField("smartContextAutocorrect", .bool(smartContextAutocorrect)),
+            TypingLogField("smartContextModelInstalled", .bool(smartContextModelInstalled)),
+            TypingLogField("smartContextState", .string(smartContextEligible ? smartContextStatus.logName : "ineligible")),
+            TypingLogField("keyboardAvailMB", .int(keyboardAvailMB)),
         ]
     }
 

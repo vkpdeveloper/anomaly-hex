@@ -53,7 +53,7 @@ pub(crate) enum Target {
         filters: Vec<Filter>,
         file_name: String,
     },
-    /// A folder: the macOS meetings and annotations folders, and Labs ›
+    /// A folder: the meetings and annotations folders, and Labs ›
     /// Screenshots' saves folder.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Folder,
@@ -77,9 +77,10 @@ pub(crate) fn open(dialog: Dialog, wake: impl Fn() + Send + 'static) -> Pending 
 }
 
 /// [`open`] for a save dialog asked from an overlay, such as Labs ›
-/// Screenshots' editor. Rune's dialogs attach to a window and refuse
-/// overlays, so on macOS this is an `NSSavePanel` of its own, free-standing
-/// above every overlay, with Hex brought forward so the panel takes keys.
+/// Screenshots' editor. On macOS this stays a free-standing `NSSavePanel`
+/// above every overlay (`ABOVE_OVERLAYS`) with Hex activated so the editor
+/// stays visible behind the sheet (Rune's standalone overlay save dialog
+/// renders at standard panel level unless the overlay suspends itself).
 /// Off the main thread, for other targets, and elsewhere it is [`open`].
 pub(crate) fn open_over_overlays(dialog: Dialog, wake: impl Fn() + Send + 'static) -> Pending {
     let (reply, pending) = channel(wake);

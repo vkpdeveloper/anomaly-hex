@@ -53,3 +53,55 @@ pub(super) const RUSSIAN: &[(&str, &str)] = &[
     ("New code", "Новый код"),
     ("Port", "Порт"),
 ];
+
+#[rustfmt::skip]
+pub(super) const HUNGARIAN: &[(&str, &str)] = &[
+    ("Phone dictation", "Diktálás telefonról"),
+    ("Dictate on Hex for Android with this computer's model, over Tailscale or Wi-Fi", "Diktáljon az androidos Hexben ennek a számítógépnek a modelljével, Tailscale-en vagy Wi-Fi-n keresztül"),
+    ("Not listening", "Nem figyel"),
+    ("Addresses", "Címek"),
+    ("No network yet. Port {}", "Még nincs hálózat. Port: {}"),
+    ("Local network", "Helyi hálózat"),
+    ("Pairing code", "Párosítási kód"),
+    ("New code", "Új kód"),
+    ("Port", "Port"),
+];
+
+#[rustfmt::skip]
+pub(super) const TURKISH: &[(&str, &str)] = &[
+    ("Phone dictation", "Telefonla dikte"),
+    ("Dictate on Hex for Android with this computer's model, over Tailscale or Wi-Fi", "Android için Hex’te bu bilgisayarın modeliyle, Tailscale veya Wi-Fi üzerinden dikte edin"),
+    ("Not listening", "Dinlemiyor"),
+    ("Addresses", "Adresler"),
+    ("No network yet. Port {}", "Henüz ağ yok. Bağlantı noktası {}"),
+    ("Local network", "Yerel ağ"),
+    ("Pairing code", "Eşleştirme kodu"),
+    ("New code", "Yeni kod"),
+    ("Port", "Bağlantı noktası"),
+];
+
+#[rustfmt::skip]
+pub(super) const ITALIAN: &[(&str, &str)] = &[
+    ("Phone dictation", "Dettatura dal telefono"),
+    ("Dictate on Hex for Android with this computer's model, over Tailscale or Wi-Fi", "Detta in Hex per Android con il modello di questo computer, tramite Tailscale o Wi-Fi"),
+    ("Not listening", "Non in ascolto"),
+    ("Addresses", "Indirizzi"),
+    ("No network yet. Port {}", "Ancora nessuna rete. Porta {}"),
+    ("Local network", "Rete locale"),
+    ("Pairing code", "Codice di abbinamento"),
+    ("New code", "Nuovo codice"),
+    ("Port", "Porta"),
+];
+
+#[rustfmt::skip]
+pub(super) const DUTCH: &[(&str, &str)] = &[
+    ("Phone dictation", "Dicteren met je telefoon"),
+    ("Dictate on Hex for Android with this computer's model, over Tailscale or Wi-Fi", "Dicteer in Hex voor Android met het model van deze computer, via Tailscale of wifi"),
+    ("Not listening", "Luistert niet"),
+    ("Addresses", "Adressen"),
+    ("No network yet. Port {}", "Nog geen netwerk. Poort {}"),
+    ("Local network", "Lokaal netwerk"),
+    ("Pairing code", "Koppelcode"),
+    ("New code", "Nieuwe code"),
+    ("Port", "Poort"),
+];

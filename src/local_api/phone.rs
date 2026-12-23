@@ -614,7 +614,7 @@ fn handle(request: HttpRequest, stream: &mut TcpStream, shared: &Shared) -> Opti
                         .read()
                         .unwrap_or_else(|error| error.into_inner())
                         .clone(),
-                    model: model.name,
+                    model: &model.name,
                 },
             ))
         }
@@ -685,8 +685,15 @@ fn transcribe(
     let Some(admission) = shared.transcription.admit_audio() else {
         return Some(HttpResponse::code(429, "busy"));
     };
+    // As at a desktop capture's start: the cleanup model loads while the
+    // clip arrives and is heard.
+    crate::dictation::cleanup::prepare();
     let language = selection.language.clone();
     let origin = origin::Origin::from_path(&request.path);
+    let context = crate::dictation::context::ContextSnapshot {
+        transcription_model: Some(selection.model),
+        ..origin.context()
+    };
     let upload = super::transcriptions::Upload {
         selection,
         admission,
@@ -706,7 +713,7 @@ fn transcribe(
     let transcript = process(
         &heard.transcript.text,
         origin.output_language(&language),
-        &origin.context(),
+        &context,
         &shared.stop,
     );
     Some(HttpResponse::json(

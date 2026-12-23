@@ -5,9 +5,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
-    if std::env::var_os("CARGO_FEATURE_HELPER").is_some() {
-        compile_helper();
-    }
+    // Every macOS build ships `scrawl-helper` (scripts/build-app.sh copies it
+    // into the bundle), so it always compiles here.
+    compile_helper();
+    // `capture-core` enables ScreenCaptureKit's macOS 26 classes; weak-link
+    // the framework so this crate's binaries still load on macOS 15 (#4144).
+    println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
     if let Ok(output) = Command::new("xcode-select").arg("-p").output()
         && output.status.success()

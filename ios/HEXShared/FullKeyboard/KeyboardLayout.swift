@@ -6,15 +6,6 @@ nonisolated enum KeyboardLayer: Equatable, Hashable, Sendable {
     case symbols
 }
 
-/// The kind of text field, as far as the key rows care.
-nonisolated enum KeyboardFieldKind: Equatable, Sendable {
-    case text
-    /// Adds `.` and `/` right of space.
-    case url
-    /// Adds `@` and `.` right of space, matching Apple's iOS 26 email layout.
-    case email
-}
-
 nonisolated enum KeyboardOrientation: Equatable, Sendable {
     case portrait
     case landscape
@@ -41,12 +32,18 @@ nonisolated struct KeyboardKey: Equatable, Sendable {
     let row: Int
     /// The drawn keycap.
     let frame: CGRect
-    /// The touch target. Hit frames tile the whole key area with no gaps.
+    /// The touch target. Hit frames (with `gapHitFrame`) tile the whole key area with no gaps.
     var hitFrame: CGRect
+    /// The space bar's band of the gap above it, under row 3's keys over it (`buildKeys`).
+    var gapHitFrame: CGRect?
     let label: String
     /// What the key types with shift instead of its character: the docked iPad's two-symbol
-    /// keys (, and !, . and ?), which show both (`KeyboardLayout.padPairs`).
+    /// keys (, and !, . and ?), which show both (`KeyboardLayout.padPairs`), and the Dvorak
+    /// punctuation keys (<, > and :).
     var shifted: String?
+    /// What pulling the key down types, drawn small above its label: Apple's key flicks on a
+    /// docked iPad (`KeyboardFlicks`); nil elsewhere.
+    var flick: String?
 
     var character: String? {
         if case .character(let text) = kind { return text }
@@ -55,6 +52,8 @@ nonisolated struct KeyboardKey: Equatable, Sendable {
 
     /// One of Settings › Keyboard › Number row's digits (`KeyboardLayout.numberRowIndex`).
     var isNumberRow: Bool { row == KeyboardLayout.numberRowIndex }
+    /// Whether a touch at `point` is this key's.
+    func takes(_ point: CGPoint) -> Bool { hitFrame.contains(point) || gapHitFrame?.contains(point) == true }
 }
 
 /// The pop-up balloon over a pressed key: a wider bubble joined to the key by a neck.
@@ -166,7 +165,7 @@ nonisolated enum KeyboardPosture: Equatable, Sendable {
     }
 
     /// Apple splits its keyboard on the Duo unfolded and held upright (the inner screen wider
-    /// than tall); Hex does too, unless Settings › Experiments › Join the keyboard when
+    /// than tall); Hex does too, unless Settings › Labs › Join the keyboard when
     /// unfolded asks for the joined one. Apple's Split Keyboard preference can't be read.
     var splitsKeyboard: Bool { self == .unfoldedWide }
 
@@ -183,6 +182,8 @@ nonisolated enum KeyboardPosture: Equatable, Sendable {
         // Duo (its keycaps start 54.5 px in at 2.95 px per point), so the platter's own inset and
         // the keys' margin add up to it.
         case .cover: 18.5
+        // Unfolded: 86 pt in on the 951 pt split screen, 19 pt joined (#3683's screenshots beside
+        // Apple's keyboard on a Duo, iOS 27.3: its q starts 18 pt in, a point outside Hex's).
         case .unfoldedWide: 86
         case .unfoldedTall: 19
         }
@@ -225,67 +226,9 @@ nonisolated struct KeyboardMetrics: Equatable, Sendable {
     /// Settings › Keyboard › Number row: the keycap height of the row of 1 to 0 above row 1
     /// (`withNumberRow()`), with a row gap under it; 0 without it.
     var numberRowHeight: CGFloat = 0
-
-    /// The suggestion strip is Apple's predictive bar from the top of its suggestion pill down.
-    /// Apple's bar is 44 pt from its panel's edge, the pill around a suggested word starts 6 pt
-    /// down, and row 1's keycaps start about 8 pt under the bar (51.7 pt down, iPhone 17 Pro,
-    /// iOS 27.2). So the strip is 38 pt, then the same 8 pt gap, and row 1 starts 46 pt down.
-    /// iOS 26 and later draw about 17 pt of their own panel above a third-party keyboard in some
-    /// presentations and nothing in others (Hex, Gboard and SwiftKey alike on an iPhone 17 Pro,
-    /// iOS 27.2: Notes has it, a Safari form's first focus doesn't), and a keyboard can't tell
-    /// which, so the strip carries its own room above the words. It was 27 pt, the part of
-    /// Apple's bar below that band: without the band the words sat 9 pt under the keyboard's top
-    /// edge and a chip touched it. Everything the strip shows (suggestions, Undo dictation, the
-    /// Full Access hint, the recording bar, the emoji panel's top row, the Logging mark) lives in
-    /// those 38 pt, centred on the words' line (`stripTextCenter`).
-    static let stripBarHeight: CGFloat = 38
-    static let stripGap: CGFloat = 8
-    /// On the iPhone Duo iOS sets the keyboard in a platter with its own band above, and the
-    /// strip is Apple's whole 44 pt bar, right on the keys.
-    static let insetStripHeight: CGFloat = 44
-    /// The Duo folded and upright: iOS's band there is 8.7 pt and Apple's keycaps start 48.7 pt
-    /// below the panel's edge (iOS 27.2), so the strip is 32 pt with the iPhone's 8 pt gap.
-    static let coverStripHeight: CGFloat = 32
-
-    /// How far below the strip's top its pills (the Hex key, the recording bar) start: they
-    /// centre on the words' line, 6 pt down in the phone's portrait strip, in the Duo's 44 pt
-    /// bar 4 pt.
-    var stripInset: CGFloat { stripTextCenter - stripPillHeight / 2 }
-    /// Apple's pill starts 6 pt below its panel's edge (iOS 27.2, iPhone 17 Pro); Hex's pills
-    /// start as far below the keyboard's own top edge, which is the panel's edge whenever iOS
-    /// draws nothing above the keyboard.
-    static let barPillTop: CGFloat = 6
-    /// The pills' height. In the phone's portrait strip, even above and below the words' line
-    /// from `barPillTop` down (28 pt), inside the strip. Elsewhere it's the strip less half a
-    /// point above and below, at most 36 pt.
-    var stripPillHeight: CGFloat {
-        guard stripHeight == Self.stripBarHeight else { return min(stripHeight - 1, 36) }
-        return 2 * min(stripTextCenter - Self.barPillTop, stripHeight - stripTextCenter)
-    }
-
-    /// Where the strip's words, dividers, chips and Hex mark centre. Apple's words sit midway
-    /// between the panel's edge and row 1's keycaps (25.3 pt down, keycaps at 52 pt, iPhone 17
-    /// Pro, iOS 27.2), so in the phone's portrait strip they're 26 pt above row 1, 20 pt below
-    /// the keyboard's top edge. Elsewhere the strip is Apple's bar and they centre in it.
-    static let barTextAboveKeys: CGFloat = 26
-    var stripTextCenter: CGFloat {
-        stripHeight == Self.stripBarHeight ? stripHeight + stripBottom - Self.barTextAboveKeys : stripHeight / 2
-    }
-    /// A suggestion's chip (an autocorrection, a pressed word, a revert) and the dividers: in
-    /// the phone's portrait strip a small chip around the word, 18 pt, even above and below the
-    /// words' line (not Apple's slot-wide 38 pt pill). Elsewhere the pill height.
-    static let barChipHeight: CGFloat = 18
-    var stripChipHeight: CGFloat {
-        stripHeight == Self.stripBarHeight ? Self.barChipHeight : stripPillHeight
-    }
-    /// The tallest band of the strip that is even above and below the words' line, from the
-    /// strip's top: what fills the strip (the Full Access hint, the emoji panel's top row, the
-    /// emoji search field) centres in it, so it sits on the line too. The whole strip where the
-    /// words centre in it.
-    var stripLineBand: (top: CGFloat, height: CGFloat) {
-        let half = min(stripTextCenter, stripHeight - stripTextCenter)
-        return (stripTextCenter - half, 2 * half)
-    }
+    /// The strip is Apple's prediction bar (`withAppleBar(turned:)`): as thick as Apple's, its
+    /// words on Apple's line and a pending word in Apple's cell-wide bubble.
+    var appleBar = false
 
     /// Apple's keycap corners (iOS 27.2: the same on every iPhone, measured from screenshots
     /// against keys Hex drew at known radii).
@@ -294,14 +237,15 @@ nonisolated struct KeyboardMetrics: Equatable, Sendable {
     /// iPhone portrait key geometry, as Apple's keyboard draws it beside Hex in the same field
     /// (iOS 27.2) on an 844 to 874 pt iPhone (17e, 17, 17 Pro): 43 pt keycaps on a 54 pt row
     /// pitch, row 1 on the same line on screen. Apple's row 4 ends 4 pt below where a
-    /// third-party keyboard's view ends, so Hex's row 4 keeps Apple's top edge and is 4 pt
-    /// shorter: 46 pt + 201 pt of keys (4 × 43 pt + 3 × 11 pt − 4 pt) = 247 pt. Hex drew iOS 26's
-    /// 45 pt keys on a 56 pt pitch with 5 pt under them, 11 to 17 pt above Apple's rows, so
-    /// fingers used to Apple's keyboard landed low on Hex's keys.
+    /// third-party keyboard's view ends, so those 4 pt come out of all four rows alike (Ryan's
+    /// call after two TestFlight testers found the space bar short, build 126): 42 pt keycaps
+    /// with Apple's 11 pt gaps, row 1's top on Apple's, rows 2 to 4 1, 2 and 3 pt above Apple's,
+    /// and row 4 ending on the view's bottom edge: 4 × 42 pt + 3 × 11 pt = 201 pt of keys under
+    /// the strip. (Row 4 used to keep Apple's top edge and be 4 pt shorter than the others.)
     static let portrait = KeyboardMetrics(
-        side: 6.5, gap: 6, rowGap: 11, keyHeight: 43,
+        side: 6.5, gap: 6, rowGap: 11, keyHeight: 42,
         stripTop: 0, stripHeight: stripBarHeight, stripBottom: stripGap,
-        keysTop: 0, keysBottom: 0, cornerRadius: keyCornerRadius, bottomRowTrim: 4
+        keysTop: 0, keysBottom: 0, cornerRadius: keyCornerRadius
     )
 
     /// Upright on iOS 26 (iPhone 12, 16 and 17 Pro, iOS 26.5, beside Hex in the same field): the
@@ -390,19 +334,18 @@ nonisolated struct KeyboardMetrics: Equatable, Sendable {
     /// Apple's key heights, row pitch, gaps and side insets put its four rows exactly on Apple's
     /// bottom four (letters and the bottom row; the 13-inch's number row has none in Hex yet),
     /// counted up from the screen's bottom: iPadOS leaves 20 pt empty under a third-party
-    /// keyboard's view and 3 pt under Apple's. Above the rows, the strip (Apple's 44 pt bar, the
-    /// words centred in it) and, above that, 44 pt kept clear: some apps draw iPadOS's shortcut
-    /// bar over a custom keyboard's top instead of above it (Notes on an iPad mini, iPadOS 26.6),
-    /// as the dictation bar keeps clear too (`barTopInset`). Floating, iPadOS draws no bar above
-    /// the keyboard and its own band below, and Hex is Apple's floating keyboard: the strip as
-    /// its 44 pt bar, then the same rows and the same 271 pt.
+    /// keyboard's view and 3 pt under Apple's. Above the rows the strip is Apple's 44 pt bar with
+    /// the words centred; above that, `padClearance` decides whether Hex keeps the shortcut bar's
+    /// room clear (`padKeepsShortcutBarClear`). Floating, iPadOS draws no bar above the keyboard
+    /// and its own band below, and Hex is Apple's floating keyboard: the strip as its 44 pt bar,
+    /// then the same rows and the same 271 pt.
     static func pad(_ placement: KeyboardPadPlacement, orientation: KeyboardOrientation) -> KeyboardMetrics {
         func docked(
             side: CGFloat, gap: CGFloat, keyHeight: CGFloat, rowGap: CGFloat, stripBottom: CGFloat, keysBottom: CGFloat, accentCell: CGFloat
         ) -> KeyboardMetrics {
             KeyboardMetrics(
                 side: side, gap: gap, rowGap: rowGap, keyHeight: keyHeight,
-                stripTop: padClearance, stripHeight: insetStripHeight, stripBottom: stripBottom,
+                stripTop: padKeepsShortcutBarClear ? padClearance : 0, stripHeight: insetStripHeight, stripBottom: stripBottom,
                 keysTop: 0, keysBottom: keysBottom, cornerRadius: keyCornerRadius, pad: placement,
                 accentCellWidth: accentCell
             )
@@ -442,10 +385,20 @@ nonisolated struct KeyboardMetrics: Equatable, Sendable {
     /// The room a docked iPad keyboard keeps clear above its strip, for iPadOS's shortcut bar.
     static let padClearance: CGFloat = 44
 
+    /// Whether iPadOS draws its own shortcut bar (undo, redo, paste, and the app's buttons) over a
+    /// docked keyboard's top instead of above it. It did in some apps on iPadOS 26 (Notes on an
+    /// iPad mini, iPadOS 26.6, TestFlight: its buttons reached about 40 pt down and covered the
+    /// strip), so Hex kept the bar's room clear there. On iPadOS 27 it draws the bar above the
+    /// keyboard — Safari on an 11-inch iPad Pro, iPadOS 27.2.1 (#3744), puts it in the platter's
+    /// own band and Hex's 44 pt sat empty, a third of the space the reporter called wasted — so
+    /// only iPadOS 26 needs the room. Only this band changes: the rows are counted up from the
+    /// view's bottom, so every key stays exactly where it was.
+    static var padKeepsShortcutBarClear: Bool { KeyboardLanguage.systemMajorVersion < 27 }
+
     /// `windowInset` is how far iOS set the keyboard in from each side of the screen (the Duo).
     /// `pad` is the iPad keyboard to draw, nil on an iPhone. `numberRow` adds Settings ›
     /// Keyboard › Number row's band above row 1, on an iPhone only (the iPad keeps Apple's rows).
-    /// `joinsUnfoldedKeyboard` is Settings › Experiments › Join the keyboard when unfolded: the
+    /// `joinsUnfoldedKeyboard` is Settings › Labs › Join the keyboard when unfolded: the
     /// Duo unfolded upright draws its joined rows rather than the split keyboard's.
     static func `for`(
         _ orientation: KeyboardOrientation,
@@ -510,20 +463,30 @@ nonisolated struct KeyboardMetrics: Equatable, Sendable {
         } else {
             base = .portrait
         }
-        guard posture != .phone else { return base }
+        guard posture != .phone else {
+            return Self.appleBarIsMeasured ? base.withAppleBar(turned: orientation == .landscape) : base
+        }
 
-        // The Duo: Apple's row pitch for each screen (56 pt folded, 59.7 pt unfolded and turned,
-        // 51.7 pt unfolded upright), keycaps starting where Apple's do, and no gap under the strip.
+        // The Duo: Apple's row pitch for each screen (56 pt folded, 63.7 pt unfolded upright,
+        // 55.1 pt unfolded and turned), keycaps starting where Apple's do, and no gap under the
+        // strip. The unfolded pitches were measured off #3683's screenshots beside Apple's
+        // keyboard in the same field (iOS 27.3: rows at 637, 701, 764.7 and 828.3 pt on the
+        // 951 pt-tall screen, 49.3 pt keycaps; 441.3, 496.7, 551.7 and 606.7 on the 669 pt-tall
+        // one, 41.4 pt keycaps). The 4 pt a row Hex drew short there left its keys above Apple's
+        // and its keyboard 17 pt shorter, the issue's "shorter, and the rows spaced slightly
+        // closer together".
         var keyHeight = base.keyHeight
         var rowGap = base.rowGap
+        var gap = base.gap
         if orientation == .portrait {
             switch posture {
             case .unfoldedTall:
-                keyHeight = 46
-                rowGap = 13.7
+                keyHeight = 49.6
+                rowGap = 14.1
+                gap = 9
             case .unfoldedWide:
-                keyHeight = 39
-                rowGap = 12.7
+                keyHeight = 41.7
+                rowGap = 13.4
             case .cover:
                 keyHeight = 45
                 rowGap = 11
@@ -547,16 +510,22 @@ nonisolated struct KeyboardMetrics: Equatable, Sendable {
         // Measured folded and upright only; unfolded, and folded in landscape, the strip is still
         // Apple's whole bar right on the keys. Folded and upright (iOS 27.2 simulator, beside
         // Apple's keyboard) Apple's row 4 ends 7 pt above the keyboard's bottom and its keycaps
-        // round 9.8 pt; Hex drew 5 pt and 7.9 pt, its rows 2 pt low. Unfolded keeps the 5 pt
-        // under row 4 it was measured with.
+        // round 9.8 pt; Hex drew 5 pt and 7.9 pt, its rows 2 pt low. Unfolded, Apple's row 4 ends
+        // 3.3 pt (upright) and 4 pt (turned) above where iOS ends Hex's view (#3683's screenshots,
+        // iOS 27.3), so the rows land on Apple's rather than a point and a half above them.
         let coverPortrait = posture == .cover && orientation == .portrait
+        let keysBottom = coverPortrait
+            ? 7
+            : orientation == .portrait && posture != .phone
+                ? (posture == .unfoldedTall ? 3.3 : 4)
+                : orientation == .portrait ? 5 : base.keysBottom
         return KeyboardMetrics(
-            side: side, gap: base.gap, rowGap: rowGap, keyHeight: keyHeight,
+            side: side, gap: gap, rowGap: rowGap, keyHeight: keyHeight,
             stripTop: base.stripTop,
             stripHeight: coverPortrait ? coverStripHeight : insetStripHeight,
             stripBottom: coverPortrait ? stripGap : 0,
             keysTop: base.keysTop,
-            keysBottom: coverPortrait ? 7 : orientation == .portrait ? 5 : base.keysBottom,
+            keysBottom: keysBottom,
             cornerRadius: coverPortrait ? 9.8 : base.cornerRadius,
             bottomRowReturnColumn: coverPortrait ? 8.5 : base.bottomRowReturnColumn,
             bottomRowLeadColumn: coverPortrait ? 1.5 : base.bottomRowLeadColumn,
@@ -564,16 +533,21 @@ nonisolated struct KeyboardMetrics: Equatable, Sendable {
         )
     }
 
-    private func with(side: CGFloat) -> KeyboardMetrics {
-        KeyboardMetrics(
-            side: side, gap: gap, rowGap: rowGap, keyHeight: keyHeight,
-            stripTop: stripTop, stripHeight: stripHeight, stripBottom: stripBottom,
+    private func with(side: CGFloat) -> KeyboardMetrics { rebuilt(side: side) }
+
+    /// These metrics with a field or two changed and the rest kept.
+    func rebuilt(side: CGFloat? = nil, stripHeight: CGFloat? = nil, stripBottom: CGFloat? = nil) -> KeyboardMetrics {
+        var m = KeyboardMetrics(
+            side: side ?? self.side, gap: gap, rowGap: rowGap, keyHeight: keyHeight,
+            stripTop: stripTop, stripHeight: stripHeight ?? self.stripHeight, stripBottom: stripBottom ?? self.stripBottom,
             keysTop: keysTop, keysBottom: keysBottom, cornerRadius: cornerRadius,
             bottomRowTrim: bottomRowTrim, bottomRowReturnColumn: bottomRowReturnColumn,
             bottomRowLeadColumn: bottomRowLeadColumn,
             modifierLetterRatio: modifierLetterRatio, pad: pad, accentCellWidth: accentCellWidth,
             numberRowHeight: numberRowHeight
         )
+        m.appleBar = appleBar
+        return m
     }
 
     /// These metrics with the keys fitted into a view `height` tall, where iOS gives the keyboard
@@ -583,10 +557,16 @@ nonisolated struct KeyboardMetrics: Equatable, Sendable {
     /// Unchanged at full height, and while the room for the keys is under half theirs (no
     /// height yet, or a passing one).
     func fitted(toHeight height: CGFloat) -> KeyboardMetrics {
+        // Apple's bar gives up its room over the 38 pt strip first, so the keys stay whole.
+        if appleBar, height < totalHeight - 0.5, stripHeight > Self.stripBarHeight,
+           height - stripArea + stripHeight - Self.stripBarHeight >= keysArea / 2 {
+            let give = min(stripHeight - Self.stripBarHeight, totalHeight - height)
+            return rebuilt(stripHeight: stripHeight - give).fitted(toHeight: height)
+        }
         let keys = height - stripArea
         guard height < totalHeight - 0.5, keys >= keysArea / 2 else { return self }
         let scale = (keys - keysTop - keysBottom + bottomRowTrim) / (4 * keyHeight + 3 * rowGap + numberRowPitch)
-        return KeyboardMetrics(
+        var fitted = KeyboardMetrics(
             side: side, gap: gap, rowGap: rowGap * scale, keyHeight: keyHeight * scale,
             stripTop: stripTop, stripHeight: stripHeight, stripBottom: stripBottom,
             keysTop: keysTop, keysBottom: keysBottom, cornerRadius: cornerRadius,
@@ -595,6 +575,8 @@ nonisolated struct KeyboardMetrics: Equatable, Sendable {
             modifierLetterRatio: modifierLetterRatio, pad: pad, accentCellWidth: accentCellWidth,
             numberRowHeight: numberRowHeight * scale
         )
+        fitted.appleBar = appleBar
+        return fitted
     }
 
     var stripArea: CGFloat { stripTop + stripHeight + stripBottom }
@@ -650,9 +632,24 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
     /// unless it offers the one asked for.
     let letters: KeyboardLetterLayout
     let posture: KeyboardPosture
-    /// Settings › Experiments › Join the keyboard when unfolded: the Duo unfolded upright
+    /// Settings › Labs › Join the keyboard when unfolded: the Duo unfolded upright
     /// draws one keyboard rather than Apple's split one.
     let joinsUnfoldedKeyboard: Bool
+    /// Settings › Labs › Dvorak punctuation keys: English's Dvorak letters gain comma
+    /// and period on row 1 and a semicolon by the space bar. False on every other arrangement,
+    /// and on a docked iPad, so those layouts are the same with the experiment on or off.
+    let dvorakPunctuation: Bool
+    /// Settings › Labs › Comma and period keys: a comma just left of the space bar and a
+    /// period just right of it on an iPhone's letters page in a text field. False where the
+    /// experiment never draws them (other pages and fields, web search's with its own `.` among
+    /// them, an iPad, and Dvorak letters with Dvorak punctuation, which puts them on row 1). True
+    /// even where the space bar has no room and they are skipped, so a bar too narrow is key for
+    /// key the same either way.
+    let commaPeriodKeys: Bool
+    /// Settings › Labs › No comma key: the comma is left off everywhere Hex draws one of its own
+    /// (the keys beside space above, and the 123 and #+= pages' punctuation row), and the period
+    /// stays. A docked iPad's Apple rows keep the keys Apple draws.
+    let noCommaKey: Bool
     /// Where the Hex key sits: Settings › Keyboard › Hex key picks the strip's trailing
     /// (Right) or leading (Left) end.
     let hexPlacement: HexKeyPlacement
@@ -663,6 +660,9 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
     let split: SplitGeometry?
     /// Docked on an iPad, its letter keys' width (`padLetterWidth(innerWidth:...)`); nil elsewhere.
     let padLetterWidth: CGFloat?
+    /// Settings › Labs › Tools in the bar: the arrow's cell, at the strip's end away from the Hex
+    /// key, comes off the suggestion slots (`StripToolsView.cellWidth`). 0 while it's off.
+    var stripToolsWidth: CGFloat = 0
 
     init(
         width: CGFloat,
@@ -681,6 +681,9 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         pad: KeyboardPadPlacement? = nil,
         numberRow: Bool = false,
         joinsUnfoldedKeyboard: Bool = false,
+        dvorakPunctuation: Bool = false,
+        commaPeriodKeys: Bool = false,
+        noCommaKey: Bool = false,
         availableHeight: CGFloat? = nil
     ) {
         self.width = width
@@ -700,6 +703,13 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         self.language = language
         self.posture = posture
         self.joinsUnfoldedKeyboard = joinsUnfoldedKeyboard
+        // Apple's own keys stand in for these on every other arrangement, and docked on an iPad.
+        self.dvorakPunctuation = dvorakPunctuation && pad?.isDocked != true && letters == .dvorak
+        // An iPhone's letters page in a text field only (not web search, whose `.` is Apple's),
+        // and not where Dvorak punctuation already puts comma and period on row 1.
+        self.commaPeriodKeys = commaPeriodKeys && pad == nil && layer == .letters && field == .text
+            && !self.dvorakPunctuation
+        self.noCommaKey = noCommaKey
         let innerWidth = width - 2 * self.horizontalInset
         var metrics = KeyboardMetrics.for(
             orientation, innerWidth: innerWidth, posture: posture, windowInset: windowInset, phoneSize: phoneSize, pad: pad,
@@ -707,6 +717,17 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         )
         if let availableHeight { metrics = metrics.fitted(toHeight: availableHeight) }
         self.metrics = metrics
+        if field.isNumberPad, metrics.pad == nil {
+            padLetterWidth = nil
+            split = nil
+            keys = Self.buildNumberPadKeys(
+                width: width, metrics: metrics, orientation: orientation, posture: posture, phoneSize: phoneSize,
+                decimal: field == .decimalPad, showsGlobe: showsGlobe, inset: self.horizontalInset, hexPlacement: hexPlacement,
+                joinsUnfoldedKeyboard: joinsUnfoldedKeyboard
+            )
+            return
+        }
+        // An iPad's number fields keep the 123 page without an ABC escape key.
         if metrics.pad?.isDocked == true {
             padLetterWidth = Self.padLetterWidth(innerWidth: innerWidth, metrics: metrics, layer: layer, language: language, letters: letters)
             self.keys = Self.buildPadKeys(
@@ -716,41 +737,72 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
             self.split = nil
             return
         }
+        let rowsField: KeyboardFieldKind = field.isNumberPad && metrics.pad == nil ? .text : field
         padLetterWidth = nil
         if posture.splitsKeyboard, orientation == .portrait, !joinsUnfoldedKeyboard {
             let built = Self.buildSplitKeys(
                 width: width,
                 metrics: metrics,
                 layer: layer,
-                field: field,
-                showsGlobe: showsGlobe,
-                showsEmoji: showsEmoji,
-                inset: self.horizontalInset,
-                language: language,
-                letters: letters,
-                hexPlacement: hexPlacement
-            )
-            self.keys = built.keys
-            self.split = built.split
-        } else {
-            self.keys = Self.buildKeys(
-                width: width,
-                metrics: metrics,
-                layer: layer,
-                field: field,
+                field: rowsField,
                 showsGlobe: showsGlobe,
                 showsEmoji: showsEmoji,
                 inset: self.horizontalInset,
                 language: language,
                 letters: letters,
                 hexPlacement: hexPlacement,
-                joinedUnfoldedWide: joinsUnfoldedKeyboard && posture == .unfoldedWide && orientation == .portrait
+                dvorakPunctuation: self.dvorakPunctuation,
+                commaPeriodKeys: self.commaPeriodKeys,
+                noCommaKey: self.noCommaKey
             )
+            self.keys = built.keys
+            self.split = built.split
+        } else {
+            var built = Self.buildKeys(
+                width: width,
+                metrics: metrics,
+                layer: layer,
+                field: rowsField,
+                showsGlobe: showsGlobe,
+                showsEmoji: showsEmoji,
+                inset: self.horizontalInset,
+                language: language,
+                letters: letters,
+                hexPlacement: hexPlacement,
+                posture: posture,
+                joinedUnfoldedWide: joinsUnfoldedKeyboard && posture == .unfoldedWide && orientation == .portrait,
+                dvorakPunctuation: self.dvorakPunctuation,
+                commaPeriodKeys: self.commaPeriodKeys,
+                noCommaKey: self.noCommaKey
+            )
+            // Settings › Labs › Numbers on row 1: an iPhone's top-row letters flick 1 to 0 (a
+            // docked iPad's flicks come from its own rows, `KeyboardPadRows`).
+            if posture == .phone, metrics.pad == nil, orientation == .portrait, KeyboardFlicks.onPhone {
+                KeyboardFlicks.addPhoneDigits(to: &built, layer: layer)
+            }
+            self.keys = built
             self.split = nil
         }
     }
 
     var isSplit: Bool { split != nil }
+
+    /// Whether this layout's keys carry key flicks and a pull down types them: a docked iPad
+    /// with Settings › Keyboard › Key flicks on, or an upright iPhone with Settings › Labs ›
+    /// Numbers on row 1 on (`KeyboardFlicks.onPhone`). Turned, the phone's 32 pt keys leave no
+    /// room for a label and its digit. Every other layout never starts a flick.
+    var flicksHere: Bool {
+        if metrics.pad?.isDocked == true { return KeyboardFlicks.isEnabled }
+        return KeyboardFlicks.onPhone && metrics.pad == nil && posture == .phone && orientation == .portrait
+    }
+
+    /// Whether this layout draws the experiment's row: joined Dvorak letters in any text,
+    /// search, URL or email field, or split Dvorak letters in a plain text field (the split
+    /// keyboard keeps a URL, email or web search field's `.` beside space). Only then is its
+    /// row 1 a key plane Adaptive touch learns.
+    var hasDvorakPunctuationRow: Bool {
+        dvorakPunctuation && !isNumberPad && layer == .letters && letters == .dvorak && (!isSplit || field == .text)
+    }
 
     /// The Duo folded draws Apple's key labels smaller: its 123 is 70 px wide there against
     /// Hex's 80 at 2.95 px per point (iOS 27.2), 0.875 of Hex's upright iPhone size, the same
@@ -759,7 +811,7 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
     var keyLabelScale: CGFloat { posture == .cover && orientation == .portrait ? Self.coverLabelScale : 1 }
 
     /// Settings › Keyboard › Number row's band is above row 1 (`KeyboardMetrics.numberRowHeight`);
-    /// its digits show on every page but 123 (`drawsNumberRow`).
+    /// it holds 1 to 0, or symbols on the 123 page (`numberRowKeys`).
     var hasNumberRow: Bool { metrics.numberRowHeight > 0 }
 
     /// The Hex key sits at the strip's leading (left) end, so what grows from it or points at
@@ -774,19 +826,6 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         numberRow: Bool = false
     ) -> CGFloat {
         KeyboardMetrics.for(orientation, posture: posture, phoneSize: phoneSize, pad: pad, numberRow: numberRow).totalHeight
-    }
-
-    /// `KeyboardKey.row` for Settings › Keyboard › Number row's digits (row 1 is 0, the strip's
-    /// Hex key -1).
-    static let numberRowIndex = -2
-    static let numberRowDigits = "1234567890".map(String.init)
-
-    /// Whether this page draws the number row: wherever its band is, but on the 123 page, whose
-    /// row 1 is the same digits in the same columns. Its band stays there, so the keyboard
-    /// keeps its height, and row 1's touch targets reach up through it: a tap where a digit was
-    /// types that digit.
-    static func drawsNumberRow(_ metrics: KeyboardMetrics, layer: KeyboardLayer) -> Bool {
-        metrics.numberRowHeight > 0 && layer != .numbers
     }
 
     var totalHeight: CGFloat { metrics.totalHeight }
@@ -812,18 +851,47 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
     var stripFrame: CGRect {
         let full = stripBarFrame
         guard let hex = key(.hex), hex.row < 0 else { return full }
-        let reserved = hex.frame.width + metrics.side + metrics.gap
+        let reserved = metrics.appleBar ? KeyboardMetrics.appleIconCellWidth : hex.frame.width + metrics.side + metrics.gap
         return hexOnLeading
             ? CGRect(x: full.minX + reserved, y: full.minY, width: full.width - reserved, height: full.height)
             : CGRect(x: full.minX, y: full.minY, width: full.width - reserved, height: full.height)
     }
 
+    /// Where the Full Access hint goes: its two lines and chip keep the strip's band, and on a
+    /// split keyboard the empty band over the other half too, so both of its lines read whole
+    /// rather than in one half. Its Open Hex chip stays at the strip's end, beside the Hex key,
+    /// so the band grows away from the key.
+    var stripHintBand: CGRect {
+        guard isSplit else { return stripFrame }
+        return hexOnLeading
+            ? CGRect(x: stripFrame.minX, y: stripFrame.minY, width: width - horizontalInset - stripFrame.minX, height: stripFrame.height)
+            : CGRect(x: horizontalInset, y: stripFrame.minY, width: stripFrame.maxX - horizontalInset, height: stripFrame.height)
+    }
+
+    /// The column a live dictation reads in (the recording bar's well, ✕ and ✓, and the words
+    /// under them), across the keyboard: the keys' own edges, and on a split keyboard a centred
+    /// column no wider than `liveColumnWidth`, so the panel reads as one unit instead of
+    /// reaching both halves' edges.
+    static let liveColumnWidth: CGFloat = 600
+    var liveColumn: ClosedRange<CGFloat> {
+        let content = max(0, width - 2 * horizontalInset - 2 * metrics.side)
+        let column = isSplit ? min(content, Self.liveColumnWidth) : content
+        let minX = horizontalInset + metrics.side + (content - column) / 2
+        return minX...(minX + column)
+    }
+
     /// The three suggestion slots, in keyboard coordinates: thirds of the bar, as Apple's are
     /// (its dividers sit at a third and two thirds of the keyboard), with the Hex key's room
-    /// taken from the slot beside it.
+    /// taken from the slot beside it. In Apple's bar, thirds of what the Hex key's cell leaves,
+    /// as Apple's three cells share what its icon's cell leaves.
+    /// With the tools' arrow, thirds of what it and the Hex key leave.
     var stripSlotFrames: [CGRect] {
-        let bar = stripBarFrame
-        let strip = stripFrame
+        var strip = stripFrame
+        if stripToolsWidth > 0 {
+            strip.size.width = max(0, strip.width - stripToolsWidth)
+            if !hexOnLeading { strip.origin.x += stripToolsWidth }
+        }
+        let bar = metrics.appleBar || stripToolsWidth > 0 ? strip : stripBarFrame
         let third = bar.width / 3
         return (0..<3).map { index in
             let minX = max(strip.minX, bar.minX + CGFloat(index) * third)
@@ -888,7 +956,7 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
     }
 
     func hitTest(_ point: CGPoint) -> KeyboardKey? {
-        keys.first { $0.hitFrame.contains(point) }
+        keys.first { $0.takes(point) }
     }
 
     /// The balloon for a character key, kept inside the keyboard's bounds. `nil` for keys
@@ -932,17 +1000,22 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         max(10, rows.prefix(2).map(\.count).max() ?? 10)
     }
 
+    /// `noComma: true` is Settings › Labs › No comma key: the punctuation row keeps its head, the
+    /// period, and loses its comma, the four keys left spreading over the row's width.
     static func characterRows(
         for layer: KeyboardLayer,
         language: KeyboardLanguage = .english,
-        letters: KeyboardLetterLayout? = nil
+        letters: KeyboardLetterLayout? = nil,
+        noComma: Bool = false
     ) -> [[String]] {
         // Greek's pages, as the system Greek keyboard shows them: ; is its question mark, so it
         // takes ?'s key on both, the ano teleia · takes ;'s key on 123, and ? takes |'s on #+=.
         let greek = language == .greek
         // Ukrainian's apostrophe key on both pages is ʼ (U+02BC), as on the system Ukrainian
         // keyboard (iOS 26.2 to 27.2 simulators), holding ʼ's options (`letterHolds`).
-        let punctuation = [".", ",", greek ? ";" : "?", "!", language == .ukrainian ? "\u{02BC}" : "'"]
+        let punctuation = (noComma
+            ? [".", greek ? ";" : "?", "!", language == .ukrainian ? "\u{02BC}" : "'"]
+            : [".", ",", greek ? ";" : "?", "!", language == .ukrainian ? "\u{02BC}" : "'"])
         switch layer {
         case .letters:
             return language.letterRows(language.offered(letters))
@@ -961,9 +1034,11 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         }
     }
 
-    /// `joinedUnfoldedWide` is the Duo unfolded upright with Settings › Experiments › Join the
+    /// `joinedUnfoldedWide` is the Duo unfolded upright with Settings › Labs › Join the
     /// keyboard when unfolded on: its rows keep the split keyboard's 39 pt keycaps, under the
-    /// portrait bottom row's columns.
+    /// portrait bottom row's columns. `dvorakPunctuation` is the experiment of that name: comma
+    /// and period on row 1 and a semicolon by the space bar. `commaPeriodKeys` is the other
+    /// experiment's, already narrowed to the letters page in a text field on an iPhone.
     private static func buildKeys(
         width: CGFloat,
         metrics m: KeyboardMetrics,
@@ -975,11 +1050,20 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         language: KeyboardLanguage,
         letters: KeyboardLetterLayout,
         hexPlacement placement: HexKeyPlacement,
-        joinedUnfoldedWide: Bool
+        posture: KeyboardPosture,
+        joinedUnfoldedWide: Bool,
+        dvorakPunctuation: Bool,
+        commaPeriodKeys: Bool,
+        noCommaKey: Bool = false
     ) -> [KeyboardKey] {
         let innerWidth = width - 2 * inset
-        let rows = characterRows(for: layer, language: language, letters: letters)
+        let rows = characterRows(for: layer, language: language, letters: letters, noComma: noCommaKey)
         let dvorak = layer == .letters && letters == .dvorak
+        // Settings › Labs › Dvorak punctuation: on the joined keyboard, row 1 keeps `,` and `.`
+        // across plain text, web search, URL and email fields so `.` never jumps between row 1
+        // and space, while URL keeps `/` and email keeps `@` beside space.
+        let punctuation = dvorak && dvorakPunctuation
+        let punctuationRow = punctuation
         // Modifiers and the bottom row keep the 10-key sizes; an 11-key layout narrows only
         // its character keys, and row 3's letters sit centred between shift and delete.
         let referenceW = letterWidth(innerWidth: innerWidth, metrics: m)
@@ -995,11 +1079,11 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
             return m.stripArea + m.keysTop + m.numberRowPitch + CGFloat(row) * (m.keyHeight + m.rowGap)
         }
 
-        var drawn: [(KeyKind, Int, CGRect, String)] = []
+        var drawn: [(kind: KeyKind, row: Int, frame: CGRect, label: String, shifted: String?)] = []
 
-        func add(_ kind: KeyKind, row: Int, x: CGFloat, w: CGFloat, label: String) {
+        func add(_ kind: KeyKind, row: Int, x: CGFloat, w: CGFloat, label: String, shifted: String? = nil) {
             let h = row == 3 ? m.bottomRowHeight : row == numberRowIndex ? m.numberRowHeight : m.keyHeight
-            drawn.append((kind, row, CGRect(x: x, y: rowY(row), width: w, height: h), label))
+            drawn.append((kind, row, CGRect(x: x, y: rowY(row), width: w, height: h), label, shifted))
         }
 
         func addCharacters(_ chars: [String], row: Int, startX: CGFloat, keyWidth: CGFloat) {
@@ -1021,16 +1105,26 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
             let pitch = lw + m.gap
             let deleteW = 1.5 * pitch - m.gap
             add(.delete, row: 0, x: right - deleteW, w: deleteW, label: "delete")
-            addCharacters(rows[0], row: 0, startX: right - deleteW - CGFloat(rows[0].count) * pitch, keyWidth: lw)
+            if punctuationRow {
+                // With the experiment, comma and period come before P on a pitch narrowed so the
+                // nine keys start at the left margin and end where row 1's letters ended.
+                let count = rows[0].count + 2
+                let rowWidth = min(lw, (right - deleteW - m.gap - left - CGFloat(count - 1) * m.gap) / CGFloat(count))
+                add(.character(","), row: 0, x: left, w: rowWidth, label: ",", shifted: "<")
+                add(.character("."), row: 0, x: left + rowWidth + m.gap, w: rowWidth, label: ".", shifted: ">")
+                addCharacters(rows[0], row: 0, startX: left + 2 * (rowWidth + m.gap), keyWidth: rowWidth)
+            } else {
+                addCharacters(rows[0], row: 0, startX: right - deleteW - CGFloat(rows[0].count) * pitch, keyWidth: lw)
+            }
             addCharacters(rows[1], row: 1, startX: left, keyWidth: lw)
             add(.shift, row: 2, x: left, w: modW, label: "shift")
             addCharacters(rows[2], row: 2, startX: left + modW + m.gap, keyWidth: lw)
         }
 
-        // The number row: 1 to 0 on the 123 page's digit columns, whatever the letters.
-        let numberRow = drawsNumberRow(m, layer: layer)
+        // The number row on the 123 page's digit columns, whatever the letters.
+        let numberRow = drawsNumberRow(m)
         if numberRow {
-            addCharacters(numberRowDigits, row: numberRowIndex, startX: centredStart(count: 10, keyWidth: referenceW), keyWidth: referenceW)
+            addCharacters(numberRowKeys(for: layer, language: language), row: numberRowIndex, startX: centredStart(count: 10, keyWidth: referenceW), keyWidth: referenceW)
         }
 
         // Rows 1 and 2.
@@ -1068,37 +1162,36 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         }
 
         // Row 4: 123/ABC, globe?, emoji?, space, field extras (@ . / . /), Hex, return.
-        let isCompactBottomRow = showsGlobe || showsEmoji || field != .text
+        // With Dvorak punctuation on row 1, web search needs no `.` beside space and takes the
+        // plain text bottom row; URL and email keep `/` and `@` without a second `.`.
+        let layoutField: KeyboardFieldKind = field.isNumberPad || (punctuation && field == .webSearch) ? .text : field
+        // Apple's portrait bottom row stands on row 3's letter columns: an iPhone's, the Duo
+        // unfolded upright's, and the joined one's. On a 40 pt-tall one the emoji key takes only
+        // the middle of its keycap, as Apple's does; the Duo unfolded and turned is 41.7 pt tall
+        // but keeps its emoji key's whole keycap (`emojiTakesTheMiddle`).
+        let portraitRow = joinedUnfoldedWide || (m.keyHeight >= 40 && posture != .unfoldedWide)
+        let emojiTakesTheMiddle = m.keyHeight >= 40 && posture != .unfoldedWide
+        let isCompactBottomRow = showsGlobe || showsEmoji || layoutField != .text
         // Docked on an iPad, the email and web rows' function keys are one letter wide, as Apple's
         // are there, so the hide-keyboard key fits beside them.
         let functionW = m.pad?.isDocked == true ? referenceW : modW
         let switchW = isCompactBottomRow ? functionW : referenceW * bottomSwitchWidthRatio
         let returnW = isCompactBottomRow ? (referenceW * compactReturnWidthRatio) : (referenceW * returnWidthRatio + m.gap)
-        var leading: [(KeyKind, CGFloat, String)] = [
+        var leading: [(KeyKind, CGFloat, String)] = field.isNumberPad ? [] : [
             layer == .letters
                 ? (.layerSwitch(.numbers), switchW, "123")
-                : (.layerSwitch(.letters), switchW, "ABC"),
+                : (.layerSwitch(.letters), switchW, language.lettersKeyLabel),
         ]
         if showsGlobe {
             leading.append((.globe, functionW, "globe"))
         }
-        if showsEmoji {
+        if showsEmoji, !field.isNumberPad {
             leading.append((.emoji, functionW, "emoji"))
         }
         if placement == .leftOfSpace {
             leading.append((.hex, functionW, "hex"))
         }
-        var trailing: [(KeyKind, CGFloat, String)] = []
-        switch field {
-        case .text:
-            break
-        case .url:
-            trailing.append((.character("."), referenceW, "."))
-            trailing.append((.character("/"), referenceW, "/"))
-        case .email:
-            trailing.append((.character("@"), referenceW, "@"))
-            trailing.append((.character("."), referenceW, "."))
-        }
+        var trailing = layoutField.keysRightOfSpace(width: referenceW, includingPeriod: !punctuation)
         if placement == .rightOfSpace {
             trailing.append((.hex, modW, "hex"))
         }
@@ -1107,7 +1200,7 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
             trailing.append((.dismiss, referenceW, "dismiss"))
         }
 
-        if field == .text, let returnColumn = m.bottomRowReturnColumn {
+        if layoutField == .text, let returnColumn = m.bottomRowReturnColumn {
             // Turned, and on the Duo folded: the page key, the globe and emoji on row 1's
             // columns (`bottomRowLeadColumn`), space up to return's column (on the Duo, Apple's
             // dictation key sits just before return: Hex has none, so space runs on) and a Hex
@@ -1116,9 +1209,9 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
             let returnStart = left + returnColumn * pitch
             let kColumn = returnStart - pitch
             let leadColumn = m.bottomRowLeadColumn ?? 1
-            var lead: [(KeyKind, String)] = [leading[0].0 == .layerSwitch(.numbers) ? (.layerSwitch(.numbers), "123") : (.layerSwitch(.letters), "ABC")]
+            var lead: [(KeyKind, String)] = field.isNumberPad ? [] : [(leading[0].0, leading[0].2)]
             if showsGlobe { lead.append((.globe, "globe")) }
-            if showsEmoji { lead.append((.emoji, "emoji")) }
+            if showsEmoji, !field.isNumberPad { lead.append((.emoji, "emoji")) }
             if placement == .leftOfSpace { lead.append((.hex, "hex")) }
             for (i, (kind, label)) in lead.enumerated() {
                 // The first key takes the columns before the rest (one and a half on the Duo
@@ -1127,7 +1220,7 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
                 let w = i == 0 && leadColumn != 1 ? leadColumn * pitch - m.gap : referenceW
                 add(kind, row: 3, x: left + column * pitch, w: w, label: label)
             }
-            let spaceStart = left + (leadColumn + CGFloat(lead.count - 1)) * pitch
+            let spaceStart = lead.isEmpty ? left : left + (leadColumn + CGFloat(lead.count - 1)) * pitch
             var spaceEnd = returnStart - m.gap
             if placement == .rightOfSpace {
                 add(.hex, row: 3, x: kColumn, w: returnStart - m.gap - kColumn, label: "hex")
@@ -1135,34 +1228,43 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
             }
             add(.space, row: 3, x: spaceStart, w: max(lw, spaceEnd - spaceStart), label: "space")
             add(.returnKey, row: 3, x: returnStart, w: right - returnStart, label: "return")
-        } else if field == .text, m.keyHeight >= 40 || m.pad == .floating || joinedUnfoldedWide {
+        } else if layoutField == .text || layoutField == .webSearch && m.bottomRowReturnColumn == nil,
+                  portraitRow || m.pad == .floating {
             // Apple's portrait bottom row stands on row 3's letter columns: 123 (and emoji, or
             // the globe on a Home-button iPhone) share the width from the edge to z's right edge,
             // the space bar runs from x to n, and return from m to the edge. With no emoji key
             // (Emoji not among the keyboards), Apple's 123 takes the whole first block. Hex's Hex
-            // key, left or right of space, comes out of the space bar.
+            // key, left or right of space, comes out of the space bar. In a web search field
+            // Apple's return is 1.75 keys' pitch wide and a `.` one pitch wide stands before it
+            // (iPhone 17 Pro, iOS 26.5 and 27.2), so the space bar ends a quarter pitch sooner.
             let pitch = referenceW + m.gap
             let blockEnd = left + 2.5 * pitch - m.gap
-            let returnStart = left + 7.5 * pitch
+            let returnStart = left + (layoutField == .webSearch ? 8.25 : 7.5) * pitch
             // Docked on an iPad, Apple's hide-keyboard key ends the row: one letter wide, after return.
             let dismissW = m.pad?.isDocked == true ? referenceW : 0
             let returnEnd = dismissW > 0 ? right - dismissW - m.gap : right
-            var block: [(KeyKind, String)] = [leading[0].0 == .layerSwitch(.numbers) ? (.layerSwitch(.numbers), "123") : (.layerSwitch(.letters), "ABC")]
+            var block: [(KeyKind, String)] = field.isNumberPad ? [] : [(leading[0].0, leading[0].2)]
             if showsGlobe { block.append((.globe, "globe")) }
             // Beside the globe, the emoji key takes x's column, where Apple's dictation key is.
-            let emojiInColumn = showsEmoji && showsGlobe
-            if showsEmoji, !emojiInColumn { block.append((.emoji, "emoji")) }
-            let blockW = (blockEnd - left - CGFloat(block.count - 1) * m.gap) / CGFloat(block.count)
+            let emojiInColumn = showsEmoji && !field.isNumberPad && showsGlobe
+            if showsEmoji, !field.isNumberPad, !emojiInColumn { block.append((.emoji, "emoji")) }
             var x = left
-            for (kind, label) in block {
-                add(kind, row: 3, x: x, w: blockW, label: label)
-                x += blockW + m.gap
+            if !block.isEmpty {
+                let blockW = (blockEnd - left - CGFloat(block.count - 1) * m.gap) / CGFloat(block.count)
+                for (kind, label) in block {
+                    add(kind, row: 3, x: x, w: blockW, label: label)
+                    x += blockW + m.gap
+                }
             }
             if emojiInColumn {
                 add(.emoji, row: 3, x: x, w: referenceW, label: "emoji")
                 x += referenceW + m.gap
             }
             var spaceEnd = returnStart - m.gap
+            if layoutField == .webSearch {
+                spaceEnd -= pitch
+                add(.character("."), row: 3, x: spaceEnd + m.gap, w: referenceW, label: ".")
+            }
             if placement == .leftOfSpace {
                 add(.hex, row: 3, x: x, w: modW, label: "hex")
                 x += modW + m.gap
@@ -1193,45 +1295,73 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
             }
         }
 
+        // Settings › Labs › Dvorak punctuation: a semicolon just left of the space bar,
+        // taking its width from it, where the bar holds a letter-wide key and a space besides.
+        if punctuation, let i = drawn.firstIndex(where: { $0.kind == .space && $0.row == 3 }) {
+            let space = drawn[i].frame
+            if space.width >= 2 * referenceW + m.gap {
+                drawn[i] = (
+                    .space, 3,
+                    CGRect(x: space.minX + referenceW + m.gap, y: space.minY, width: space.width - referenceW - m.gap, height: space.height),
+                    "space", nil
+                )
+                drawn.append((.character(";"), 3, CGRect(x: space.minX, y: space.minY, width: referenceW, height: space.height), ";", ":"))
+            }
+        }
+
+        // Settings › Labs › Comma and period keys: a comma just left of the space bar and
+        // a period just right of it, taking their width from it, where the bar still holds a
+        // letter-wide key and a space besides both.
+        if commaPeriodKeys {
+            Self.addCommaPeriodKeys(to: &drawn, keyWidth: referenceW, gap: m.gap, comma: !noCommaKey)
+        }
+
         // Touch targets: split every gap down the middle; outer keys reach the edges, and row 1
         // the gap under the strip (or the strip's bottom band).
         let top = m.stripArea - max(m.stripBottom, stripTouchBand)
         let bottom = m.totalHeight
         var keys: [KeyboardKey] = []
+        // The gap above the space bar is the space bar's, as Apple's (iOS 27.2) is: row 3's keys over it
+        // end at their keycaps. Elsewhere gaps split, so a low m over return stays m (Ryan's taps).
+        let spaceKeycap = m.pad == nil ? drawn.first { $0.kind == .space && $0.row == 3 }?.frame : nil
+        var spaceBand: (CGFloat, CGFloat)?
         for row in (numberRow ? [numberRowIndex] : []) + Array(0..<4) {
-            let rowKeys = drawn.filter { $0.1 == row }.sorted { $0.2.minX < $1.2.minX }
+            let rowKeys = drawn.filter { $0.row == row }.sorted { $0.frame.minX < $1.frame.minX }
             let y0 = row == numberRowIndex || (row == 0 && !numberRow) ? top : rowY(row) - m.rowGap / 2
             let y1 = row == 3 ? bottom : rowY(row == numberRowIndex ? 0 : row + 1) - m.rowGap / 2
             for (i, item) in rowKeys.enumerated() {
-                let x0 = i == 0 ? 0 : (rowKeys[i - 1].2.maxX + item.2.minX) / 2
-                let x1 = i == rowKeys.count - 1 ? width : (item.2.maxX + rowKeys[i + 1].2.minX) / 2
+                let x0 = i == 0 ? 0 : (rowKeys[i - 1].frame.maxX + item.frame.minX) / 2
+                let x1 = i == rowKeys.count - 1 ? width : (item.frame.maxX + rowKeys[i + 1].frame.minX) / 2
                 var hit = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
-                if item.0 == .emoji, row == 3, m.keyHeight >= 40 {
+                if row == 3, item.kind == .space, i > 0, rowKeys[i - 1].kind == .emoji {
+                    // Apple's emoji key takes only the middle of its keycap, leaving a 9 pt strip
+                    // beside the space bar that types nothing. Space takes half of it, keeping a
+                    // 4.5 pt dead buffer beside emoji so a thumb aimed at it doesn't type space.
+                    let emojiHitMaxX = rowKeys[i - 1].frame.maxX - (emojiTakesTheMiddle ? 6 : 0)
+                    if hit.minX - emojiHitMaxX > 4.5 {
+                        hit.origin.x -= 4.5
+                        hit.size.width += 4.5
+                    }
+                }
+                if row == 2, let space = spaceKeycap, item.frame.midX > space.minX, item.frame.midX < space.maxX {
+                    hit.size.height = item.frame.maxY - y0
+                    spaceBand = (min(spaceBand?.0 ?? x0, x0), max(spaceBand?.1 ?? x1, x1))
+                }
+                if item.kind == .emoji, row == 3, emojiTakesTheMiddle {
                     // Apple's emoji key takes taps only well inside its keycap, 6 pt in from each
                     // side and 7.5 pt below its top, and the margins around it type nothing:
                     // a finger aimed at 123 or space that lands near it doesn't switch keyboards.
-                    hit = CGRect(x: item.2.minX + 6, y: item.2.minY + 7.5, width: item.2.width - 12, height: y1 - item.2.minY - 7.5)
+                    hit = CGRect(x: item.frame.minX + 6, y: item.frame.minY + 7.5, width: item.frame.width - 12, height: y1 - item.frame.minY - 7.5)
                 }
-                keys.append(KeyboardKey(
-                    kind: item.0,
-                    row: row,
-                    frame: item.2,
-                    hitFrame: hit,
-                    label: item.3
-                ))
+                var key = KeyboardKey(kind: item.kind, row: row, frame: item.frame, hitFrame: hit, label: item.label, shifted: item.shifted)
+                if item.kind == .space, row == 3, let band = spaceBand {
+                    key.gapHitFrame = CGRect(x: band.0, y: rowY(3) - m.rowGap, width: band.1 - band.0, height: m.rowGap / 2)
+                }
+                keys.append(key)
             }
         }
         if placement.isInStrip {
-            // A bare mark in a target wider than tall, inset like the suggestion pills.
-            let height = m.stripPillHeight
-            let width: CGFloat = 44
-            let x = placement == .stripLeading ? left : right - width
-            let frame = CGRect(x: x, y: m.stripTop + m.stripInset, width: width, height: height)
-            let target = frame.insetBy(dx: -4, dy: -4)
-            // Up to the strip's top at least: the room above the pill belongs to the key too.
-            let targetTop = min(target.minY, m.stripTop)
-            let hitFrame = CGRect(x: target.minX, y: targetTop, width: target.width, height: top - targetTop)
-            keys.append(KeyboardKey(kind: .hex, row: -1, frame: frame, hitFrame: hitFrame, label: "hex"))
+            keys.append(stripHexKey(width: width, metrics: m, inset: inset, placement: placement))
         }
         return keys
     }
@@ -1271,143 +1401,5 @@ nonisolated struct SplitGeometry: Equatable, Sendable {
             return (Array(row[...(n / 2)]), Array(row[(n / 2)...]))
         }
         return (Array(row[..<(n / 2)]), Array(row[(n / 2)...]))
-    }
-}
-
-extension KeyboardLayout {
-    /// The split keyboard: each row's halves at the keyboard's sides with Apple's key sizes,
-    /// row 2 in half a key from the side and row 3's letters a key and a half, two space bars,
-    /// and touch targets that tile each half but leave the middle to no key.
-    static func buildSplitKeys(
-        width: CGFloat,
-        metrics m: KeyboardMetrics,
-        layer: KeyboardLayer,
-        field: KeyboardFieldKind,
-        showsGlobe: Bool,
-        showsEmoji: Bool,
-        inset: CGFloat,
-        language: KeyboardLanguage,
-        letters: KeyboardLetterLayout = .own,
-        hexPlacement placement: HexKeyPlacement
-    ) -> (keys: [KeyboardKey], split: SplitGeometry) {
-        typealias G = SplitGeometry
-        // Dvorak splits like the other layouts, delete ending row 3 (Apple's split Dvorak unobserved).
-        let rows = characterRows(for: layer, language: language, letters: letters)
-        let left = inset + m.side
-        let right = width - inset - m.side
-        let p = G.pitch
-
-        func rowY(_ row: Int) -> CGFloat {
-            if row == numberRowIndex { return m.stripArea + m.keysTop }
-            return m.stripArea + m.keysTop + m.numberRowPitch + CGFloat(row) * (m.keyHeight + m.rowGap)
-        }
-        var drawn: [(KeyKind, Int, CGRect, String, Bool)] = [] // kind, row, frame, label, right half
-        func add(_ kind: KeyKind, row: Int, x: CGFloat, w: CGFloat, label: String, rightHalf: Bool) {
-            let h = row == numberRowIndex ? m.numberRowHeight : m.keyHeight
-            drawn.append((kind, row, CGRect(x: x, y: rowY(row), width: w, height: h), label, rightHalf))
-        }
-        func addRow(_ chars: [String], row: Int, leftStart: CGFloat, rightEnd: CGFloat) -> (CGFloat, CGFloat) {
-            let (l, r) = G.halves(chars)
-            for (i, ch) in l.enumerated() {
-                add(.character(ch), row: row, x: leftStart + CGFloat(i) * p, w: G.keyWidth, label: ch, rightHalf: false)
-            }
-            let rStart = rightEnd - CGFloat(r.count) * p + G.gap
-            for (i, ch) in r.enumerated() {
-                add(.character(ch), row: row, x: rStart + CGFloat(i) * p, w: G.keyWidth, label: ch, rightHalf: true)
-            }
-            return (leftStart + CGFloat(l.count) * p - G.gap, rStart)
-        }
-
-        // The number row: 1 to 5 and 6 to 0 over row 1's halves.
-        let numberRow = drawsNumberRow(m, layer: layer)
-        if numberRow {
-            _ = addRow(numberRowDigits, row: numberRowIndex, leftStart: left, rightEnd: right)
-        }
-
-        // Rows 1 and 2: row 2 sits half a key in from each side.
-        let (leftEdge, rightEdge) = addRow(rows[0], row: 0, leftStart: left, rightEnd: right)
-        _ = addRow(rows[1], row: 1, leftStart: left + p / 2, rightEnd: right - p / 2)
-
-        // Row 3: shift (or the page switch) and delete at the sides, the middle keys a key and a
-        // half in from each side.
-        switch layer {
-        case .letters: add(.shift, row: 2, x: left, w: G.modifierWidth, label: "shift", rightHalf: false)
-        case .numbers: add(.layerSwitch(.symbols), row: 2, x: left, w: G.modifierWidth, label: "#+=", rightHalf: false)
-        case .symbols: add(.layerSwitch(.numbers), row: 2, x: left, w: G.modifierWidth, label: "123", rightHalf: false)
-        }
-        _ = addRow(rows[2], row: 2, leftStart: left + 1.5 * p, rightEnd: right - 1.5 * p)
-        add(.delete, row: 2, x: right - G.modifierWidth, w: G.modifierWidth, label: "delete", rightHalf: true)
-
-        // Row 4: 123/ABC, globe?, emoji? and a space bar on the left; a space bar, the field's
-        // extras, Hex (when it sits in the row) and return on the right.
-        var x = left
-        let switchKind: KeyKind = layer == .letters ? .layerSwitch(.numbers) : .layerSwitch(.letters)
-        add(switchKind, row: 3, x: x, w: G.layerSwitchWidth, label: layer == .letters ? "123" : "ABC", rightHalf: false)
-        x += G.layerSwitchWidth + G.gap
-        if showsGlobe {
-            add(.globe, row: 3, x: x, w: G.smallKeyWidth, label: "globe", rightHalf: false)
-            x += G.smallKeyWidth + G.gap
-        }
-        if showsEmoji {
-            add(.emoji, row: 3, x: x, w: G.smallKeyWidth, label: "emoji", rightHalf: false)
-            x += G.smallKeyWidth + G.gap
-        }
-        add(.space, row: 3, x: x, w: max(G.keyWidth, leftEdge - x), label: "space", rightHalf: false)
-
-        var trailing: [(KeyKind, CGFloat, String)] = []
-        switch field {
-        case .text: break
-        case .url:
-            trailing.append((.character("."), G.smallKeyWidth, "."))
-            trailing.append((.character("/"), G.smallKeyWidth, "/"))
-        case .email:
-            trailing.append((.character("@"), G.smallKeyWidth, "@"))
-            trailing.append((.character("."), G.smallKeyWidth, "."))
-        }
-        if !placement.isInStrip {
-            trailing.append((.hex, G.smallKeyWidth, "hex"))
-        }
-        trailing.append((.returnKey, G.returnWidth, "return"))
-        let trailingWidth = trailing.reduce(0) { $0 + $1.1 + G.gap }
-        let spaceRightWidth = max(G.keyWidth, right - rightEdge - trailingWidth)
-        add(.space, row: 3, x: rightEdge, w: spaceRightWidth, label: "space", rightHalf: true)
-        x = rightEdge + spaceRightWidth + G.gap
-        for (kind, w, label) in trailing {
-            add(kind, row: 3, x: x, w: w, label: label, rightHalf: true)
-            x += w + G.gap
-        }
-
-        // Touch targets: each half tiles from its side to half a gap past its inner key; the
-        // middle between the halves is no key's.
-        let top = m.stripArea - max(m.stripBottom, stripTouchBand)
-        var keys: [KeyboardKey] = []
-        for row in (numberRow ? [numberRowIndex] : []) + Array(0..<4) {
-            let y0 = row == numberRowIndex || (row == 0 && !numberRow) ? top : rowY(row) - m.rowGap / 2
-            let y1 = row == 3 ? m.totalHeight : rowY(row == numberRowIndex ? 0 : row + 1) - m.rowGap / 2
-            for half in [false, true] {
-                let items = drawn.filter { $0.1 == row && $0.4 == half }.sorted { $0.2.minX < $1.2.minX }
-                for (i, item) in items.enumerated() {
-                    let x0 = i == 0 ? (half ? item.2.minX - G.gap / 2 : 0) : (items[i - 1].2.maxX + item.2.minX) / 2
-                    let x1 = i == items.count - 1 ? (half ? width : item.2.maxX + G.gap / 2) : (item.2.maxX + items[i + 1].2.minX) / 2
-                    keys.append(KeyboardKey(
-                        kind: item.0,
-                        row: row,
-                        frame: item.2,
-                        hitFrame: CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0),
-                        label: item.3
-                    ))
-                }
-            }
-        }
-        if placement.isInStrip {
-            let height = m.stripPillHeight
-            let hexWidth: CGFloat = 44
-            let hx = placement == .stripLeading ? left : right - hexWidth
-            let frame = CGRect(x: hx, y: m.stripTop + m.stripInset, width: hexWidth, height: height)
-            let target = frame.insetBy(dx: -4, dy: -4)
-            let hitFrame = CGRect(x: target.minX, y: target.minY, width: target.width, height: top - target.minY)
-            keys.append(KeyboardKey(kind: .hex, row: -1, frame: frame, hitFrame: hitFrame, label: "hex"))
-        }
-        return (keys, SplitGeometry(leftEdge: leftEdge, rightEdge: rightEdge))
     }
 }

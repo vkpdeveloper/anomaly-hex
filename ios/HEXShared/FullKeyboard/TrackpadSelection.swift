@@ -5,6 +5,11 @@ import UIKit
 @MainActor
 struct TrackpadSelectionState {
     var enabled = false
+    /// Settings › Labs › Trackpad haptics: word, line and edge detents while moving the
+    /// space bar's trackpad. Off by default; the hold's own latch pop follows Haptics.
+    var hapticsEnabled = false
+    var onHaptic: ((TrackpadHapticEvent) -> Void)?
+    var onMovementKeepWarm: ((TimeInterval) -> Void)?
     var session: TrackpadSelectionSession?
     /// A Dictate waiting for its dictation's words: the selection they will replace.
     var pendingDictation: PendingSelectionDictation?
@@ -19,7 +24,7 @@ struct PendingSelectionDictation {
     var document: UUID?
 }
 
-/// Settings › Experiments › Two-thumb selection: while the space bar is the trackpad, a second
+/// Settings › Labs › Two-thumb selection: while the space bar is the trackpad, a second
 /// finger starts a selection instead of being ignored. A keyboard can't select in the host, so
 /// the range lives here, shown in the strip, and the actions change the text through the same
 /// `KeyboardTextTarget` moves the keys use. Each thumb moves one end with its own
@@ -104,8 +109,10 @@ final class TrackpadSelectionSession {
         after = String(text[cursor...])
         self.sharedBefore = min(max(0, sharedBefore), boundaries[cursor])
         self.sharedAfter = min(max(0, sharedAfter), boundaries[boundaries.count - 1] - boundaries[cursor])
-        left = End(state: state, point: .zero, time: 0)
-        right = End(state: state, point: .zero, time: 0)
+        var clean = state
+        clean.setBoundaryHapticsEnabled(false)
+        left = End(state: clean, point: .zero, time: 0)
+        right = End(state: clean, point: .zero, time: 0)
     }
 
     /// The fingers that control the ends: the one further left the start, the other the end.

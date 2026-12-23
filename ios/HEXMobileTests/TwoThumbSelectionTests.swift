@@ -2,7 +2,7 @@ import UIKit
 import XCTest
 @testable import HEX
 
-/// Settings › Experiments › Two-thumb selection: while the space bar is the trackpad, a second
+/// Settings › Labs › Two-thumb selection: while the space bar is the trackpad, a second
 /// finger picks a range the strip shows, and Delete, Cut, Copy, Dictate or Cancel act on it.
 /// Off, a second finger is ignored as it always was.
 @MainActor
@@ -19,7 +19,7 @@ final class TwoThumbSelectionTests: XCTestCase {
         target = FixtureTextTarget()
         target.autocapitalizationType = UITextAutocapitalizationType.none
         let ac = AutocorrectEngine(learnedWords: LearnedWordsStore(defaults: defaults))
-        engine = FullKeyboardEngine(target: target, autocorrect: ac)
+        engine = FullKeyboardEngine(suggestionExecution: .immediate, target: target, autocorrect: ac)
         engine.width = 393
         engine.clock = { [unowned self] in self.now }
         engine.configureForField()
@@ -540,7 +540,7 @@ final class TwoThumbSelectionUTF16Tests: XCTestCase {
         suiteName = "TwoThumbSelectionUTF16Tests-\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suiteName)!
         target = UTF16TextTarget(text: "a👍🏽bc")
-        engine = FullKeyboardEngine(target: target, autocorrect: AutocorrectEngine(learnedWords: LearnedWordsStore(defaults: defaults)))
+        engine = FullKeyboardEngine(suggestionExecution: .immediate, target: target, autocorrect: AutocorrectEngine(learnedWords: LearnedWordsStore(defaults: defaults)))
         engine.width = 393
         engine.clock = { [unowned self] in self.now }
         engine.configureForField()
@@ -626,7 +626,7 @@ final class TwoThumbSelectionUTF16Tests: XCTestCase {
     }
 
     private func typewriterEngine(_ target: KeyboardTextTarget) -> FullKeyboardEngine {
-        let engine = FullKeyboardEngine(target: target, autocorrect: AutocorrectEngine(learnedWords: LearnedWordsStore(defaults: defaults)))
+        let engine = FullKeyboardEngine(suggestionExecution: .immediate, target: target, autocorrect: AutocorrectEngine(learnedWords: LearnedWordsStore(defaults: defaults)))
         engine.width = 393
         engine.configureForField()
         return engine

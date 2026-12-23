@@ -106,6 +106,149 @@ fn a_retired_yearly_stats_key_never_returns_to_the_file() {
     assert_eq!(saved["labs"]["history_stats"], json!(true));
 }
 
+/// The retired Inline settings search switch loads into New settings window
+/// and never returns to the file.
+#[test]
+fn a_retired_sidebar_search_key_turns_on_new_settings_window() {
+    let file = SettingsFile::new(br#"{"labs":{"sidebar_search":true}}"#);
+    let settings = AppSettings::load_from(&file.path).unwrap();
+    assert!(settings.labs.new_settings_window);
+    let saved: Value = serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap();
+    assert!(
+        saved["labs"].get("sidebar_search").is_none(),
+        "the retired key is stripped: {saved}"
+    );
+    assert_eq!(saved["labs"]["new_settings_window"], json!(true));
+}
+
+/// New settings window first shipped as `settings_rows`: its saved switch
+/// and choices load under the new keys and are written back only there.
+#[test]
+fn new_settings_window_reads_its_first_keys() {
+    let file = SettingsFile::new(
+        br#"{"labs":{"settings_rows":true,"settings_rows_icons":"none","settings_rows_agents_done":true}}"#,
+    );
+    let (settings, issue) = AppSettings::load_checked_from(&file.path).unwrap();
+    assert!(issue.is_none());
+    assert!(settings.labs.new_settings_window);
+    assert!(settings.labs.new_settings_window_agents_done);
+    assert_eq!(
+        settings.labs.new_settings_window_icons,
+        crate::app_settings::SettingsRowsIcons::None
+    );
+    let mut changed = settings.clone();
+    changed.sound_effect_volume = 0.37;
+    settings
+        .update_at(&changed, &file.path, Policy::default())
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap();
+    for old in [
+        "settings_rows",
+        "settings_rows_icons",
+        "settings_rows_agents_done",
+    ] {
+        assert!(saved["labs"].get(old).is_none(), "{old}: {saved}");
+    }
+    assert_eq!(saved["labs"]["new_settings_window"], json!(true));
+}
+
+#[test]
+fn an_old_lab_key_beside_its_new_name_keeps_every_lab() {
+    let file = SettingsFile::new(
+        br#"{"labs":{"cohere_spellings":false,"vocabulary_spellings":true,"live_text":true}}"#,
+    );
+    let (settings, issue) = AppSettings::load_checked_from(&file.path).unwrap();
+    assert!(issue.is_none());
+    assert!(settings.labs.vocabulary_spellings, "the current key wins");
+    assert!(
+        settings.labs.live_text,
+        "other labs keep their saved values"
+    );
+    let mut changed = settings.clone();
+    changed.sound_effect_volume = 0.37;
+    settings
+        .update_at(&changed, &file.path, Policy::default())
+        .unwrap();
+    assert!(file.backups().is_empty(), "nothing was unreadable");
+    let saved: Value = serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap();
+    assert!(saved["labs"].get("cohere_spellings").is_none(), "{saved}");
+    assert_eq!(saved["labs"]["vocabulary_spellings"], json!(true));
+}
+
+#[test]
+fn an_old_lab_key_alone_is_saved_under_its_new_name() {
+    let file = SettingsFile::new(br#"{"labs":{"cohere_spellings":true}}"#);
+    let settings = AppSettings::load_from(&file.path).unwrap();
+    assert!(settings.labs.vocabulary_spellings);
+    let mut changed = settings.clone();
+    changed.sound_effect_volume = 0.37;
+    settings
+        .update_at(&changed, &file.path, Policy::default())
+        .unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap();
+    assert!(saved["labs"].get("cohere_spellings").is_none(), "{saved}");
+    assert_eq!(saved["labs"]["vocabulary_spellings"], json!(true));
+}
+
+#[test]
+fn a_retired_playground_switch_loads_cleanly_without_backup() {
+    for raw in [
+        br#"{"labs":{"playground":true}}"#.as_slice(),
+        br#"{"labs":{"playground":false}}"#.as_slice(),
+        br#"{"labs":{"cleanup_tagger":true,"cleanup_tagger_v2":false,"screen_vocabulary":false,"learn_from_corrections":true}}"#.as_slice(),
+        br#"{"labs":{"live_chapters":false,"meeting_import":true,"transcript_edits":false,"meeting_speaker_names":false}}"#.as_slice(),
+        br#"{"labs":{"failure_notices":false,"confirm_long_cancels":true,"meeting_indicator_display":true,"calendar_bulk_select":false}}"#.as_slice(),
+        br#"{"labs":{"paste_last_picker":true,"keep_cancelled_words":false}}"#.as_slice(),
+        br#"{"labs":{"paste_last_picker":false}}"#.as_slice(),
+        // A development build's switch that never shipped.
+        br#"{"labs":{"clean_up_on_auto":true}}"#.as_slice(),
+    ] {
+        let file = SettingsFile::new(raw);
+        let (settings, issue) = AppSettings::load_checked_from(&file.path).unwrap();
+        assert!(issue.is_none(), "retired labs switches must load cleanly");
+        assert!(settings.clean_up_what_i_say);
+        assert!(settings.screen_vocabulary);
+        assert!(settings.learn_from_corrections);
+        assert!(settings.meetings.speaker_names);
+        assert!(settings.meetings.live_chapters);
+        assert!(
+            file.backups().is_empty(),
+            "must not create unreadable backup"
+        );
+    }
+}
+
+/// SenseVoice Small was removed from the catalog for its upstream licence. A
+/// settings file that still chooses it costs only the speech model: the rest
+/// loads, launch is not refused, and the file stays as its owner left it.
+#[test]
+fn a_removed_catalog_model_falls_back_without_blocking_launch() {
+    let raw = br#"{
+        "sound_effects": false,
+        "meetings": {"enabled": true},
+        "transcription": {"model": "sense_voice_small", "language": "zh"}
+    }"#;
+    let file = SettingsFile::new(raw);
+    let (settings, issue) = AppSettings::load_checked_from(&file.path).unwrap();
+    assert!(
+        issue.is_none(),
+        "a removed model is not unreadable settings"
+    );
+    assert_eq!(
+        settings.transcription,
+        TranscriptionSelection::default(),
+        "the removed model falls back to the default selection"
+    );
+    assert!(!settings.sound_effects);
+    assert!(settings.meetings.enabled);
+    assert_eq!(
+        fs::read(&file.path).unwrap(),
+        raw,
+        "a stale model never rewrites the file"
+    );
+    assert!(file.backups().is_empty());
+}
+
 #[test]
 fn simultaneous_updates_serialize_the_read_merge_and_write() {
     let file = SettingsFile::new(b"{}");
@@ -498,6 +641,45 @@ fn an_invalid_dictation_style_choice_resets_only_that_field() {
     assert!(file.backups().is_empty());
 }
 
+/// Labs › Choose meeting audio's saved source is hand-editable, so a broken
+/// or unknown value keeps every other setting and loads as all computer
+/// audio instead of refusing the file.
+#[test]
+fn an_invalid_meeting_audio_source_choice_loads_all_computer_audio() {
+    let original = br#"{"labs":{"meeting_audio_source":true,"meeting_audio_source_choice":{"app":{"id":7}},"live_text":true}}"#;
+    let file = SettingsFile::new(original);
+    let settings = AppSettings::load_from(&file.path).unwrap();
+    assert!(settings.labs.meeting_audio_source);
+    assert_eq!(
+        settings.labs.meeting_audio_source_choice,
+        crate::meeting::audio_source::SourceChoice::All
+    );
+    assert!(settings.labs.live_text);
+    assert_eq!(fs::read(&file.path).unwrap(), original);
+    assert!(file.backups().is_empty());
+}
+
+/// A saved choice survives a save and load, so the app or output a person
+/// picked is still chosen after a restart.
+#[test]
+fn a_meeting_audio_source_choice_round_trips_through_settings() {
+    let file = SettingsFile::new(b"{}");
+    let mut settings = AppSettings::load_from(&file.path).unwrap();
+    settings.labs.meeting_audio_source = true;
+    settings.labs.meeting_audio_source_choice =
+        crate::meeting::audio_source::SourceChoice::Output {
+            id: "alsa_output.pci-0000_00_1f.3.analog-stereo".into(),
+            name: "Built-in Audio".into(),
+        };
+    settings.write_to(&file.path).unwrap();
+    let reloaded = AppSettings::load_from(&file.path).unwrap();
+    assert_eq!(
+        reloaded.labs.meeting_audio_source_choice,
+        settings.labs.meeting_audio_source_choice
+    );
+    assert!(reloaded.labs.meeting_audio_source);
+}
+
 #[test]
 fn a_microphone_linger_window_outside_the_choices_loads_the_default() {
     let original = br#"{"labs":{"keep_microphone_open":true,"keep_microphone_open_seconds":45,"live_text":true}}"#;
@@ -569,6 +751,25 @@ fn an_invalid_stop_phrase_loads_the_default_and_keeps_its_switch() {
 }
 
 #[test]
+fn an_invalid_clipboard_phrase_loads_the_default_and_keeps_its_switch() {
+    let original =
+        br#"{"labs":{"clipboard_phrase":true,"clipboard_phrase_text":"clip","live_text":true}}"#;
+    let file = SettingsFile::new(original);
+    let settings = AppSettings::load_from(&file.path).unwrap();
+    assert!(
+        settings.labs.clipboard_phrase,
+        "the switch stays as saved; only the phrase falls back"
+    );
+    assert_eq!(
+        settings.labs.clipboard_phrase_text,
+        crate::dictation::clipboard_phrase::DEFAULT_PHRASE
+    );
+    assert!(settings.labs.live_text);
+    assert_eq!(fs::read(&file.path).unwrap(), original);
+    assert!(file.backups().is_empty());
+}
+
+#[test]
 fn an_invalid_signature_loads_the_default_and_keeps_its_switch() {
     let original = br#"{"labs":{"signature":true,"signature_text":"two\nlines","live_text":true}}"#;
     let file = SettingsFile::new(original);
@@ -596,6 +797,42 @@ fn an_empty_signature_stays_empty_and_appends_nothing() {
     assert_eq!(
         crate::dictation::signature::append("we ship friday", &settings.labs.signature_text, true),
         None
+    );
+}
+
+#[test]
+fn a_settings_file_without_the_same_line_option_keeps_the_signature_on_its_own_line() {
+    let (settings, repaired) =
+        decode_value(&mut json!({"labs": {"signature": true, "signature_text": "x"}}));
+    assert!(!repaired);
+    assert!(settings.labs.signature);
+    assert!(!settings.labs.signature_same_line);
+    assert_eq!(
+        crate::dictation::signature::append_with(
+            "see you soon",
+            &settings.labs.signature_text,
+            true,
+            settings.labs.signature_same_line,
+        ),
+        Some("see you soon\nx".to_owned())
+    );
+}
+
+#[test]
+fn a_saved_same_line_option_loads() {
+    let (settings, repaired) = decode_value(
+        &mut json!({"labs": {"signature": true, "signature_text": "x", "signature_same_line": true}}),
+    );
+    assert!(!repaired);
+    assert!(settings.labs.signature_same_line);
+    assert_eq!(
+        crate::dictation::signature::append_with(
+            "see you soon",
+            &settings.labs.signature_text,
+            true,
+            settings.labs.signature_same_line,
+        ),
+        Some("see you soon x".to_owned())
     );
 }
 
@@ -1098,4 +1335,41 @@ fn a_managed_lock_saves_a_retired_yearly_stats_choice_as_dictation_stats() {
         "the file's own Yearly stats choice survives the lock"
     );
     assert!(saved["labs"].get("yearly_stats").is_none());
+}
+/// Labs › Model switch shortcut saves both selections in one write: the saved
+/// other model becomes the one that runs, and the one that ran becomes the
+/// way back. A reload sees the same pair.
+#[test]
+fn a_model_switch_swap_saves_both_selections() {
+    use crate::app_settings::KeyboardModelChoice;
+    use crate::transcription::other_model;
+    let file = SettingsFile::new(b"{}");
+    let base = AppSettings::load_from(&file.path).unwrap();
+    let mut settings = base.clone();
+    settings.labs.model_switch_shortcut = true;
+    settings.model_switch_other = Some(KeyboardModelChoice {
+        model: TranscriptionModelId::ParakeetV3,
+        language: "es".into(),
+    });
+    let before = settings.transcription.clone();
+    let plan = other_model::planned(&settings).unwrap().unwrap();
+    let mut candidate = settings.clone();
+    candidate.model_switch_other = Some(plan.other.clone());
+    candidate.remember_transcription(plan.to.clone());
+    let saved = base
+        .update_at(&candidate, &file.path, Policy::default())
+        .unwrap();
+    assert_eq!(saved.transcription.model, TranscriptionModelId::ParakeetV3);
+    assert_eq!(saved.transcription.language, "es");
+    assert_eq!(
+        saved.model_switch_other,
+        Some(KeyboardModelChoice {
+            model: before.model,
+            language: before.language,
+        })
+    );
+
+    let reloaded = AppSettings::load_from(&file.path).unwrap();
+    assert_eq!(reloaded.transcription, saved.transcription);
+    assert_eq!(reloaded.model_switch_other, saved.model_switch_other);
 }

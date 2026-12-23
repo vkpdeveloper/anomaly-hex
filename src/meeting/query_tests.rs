@@ -26,6 +26,7 @@ fn list(library: &Library, include_in_progress: bool) -> String {
                 query: None,
                 limit: 20,
                 include_in_progress,
+                tag: None,
             },
             NOW,
         )
@@ -44,6 +45,7 @@ fn search(query: &str, fuzzy: bool) -> String {
                 fuzzy,
                 include_in_progress: true,
                 vocabulary: Vec::new(),
+                tag: None,
             },
             NOW,
         )
@@ -101,6 +103,7 @@ fn list_filters_by_title_and_time() {
                     query: title.map(Into::into),
                     limit: 20,
                     include_in_progress: true,
+                    tag: None,
                 },
                 NOW,
             )
@@ -164,6 +167,7 @@ fn ranked(query: &str) -> String {
                 fuzzy: true,
                 include_in_progress: true,
                 vocabulary: Vec::new(),
+                tag: None,
             },
             NOW,
         )
@@ -463,6 +467,30 @@ fn notes_are_read_and_their_absence_is_explicit() {
 }
 
 #[test]
+fn looking_up_one_meeting_loads_only_its_candidates() {
+    let library = library();
+    let cached = |library: &Library| library.cache.lock().unwrap().len();
+    let weekly = library.meeting(WEEKLY).unwrap();
+    assert_eq!(cached(&library), 1);
+    assert!(library.meeting("1799999999999-9999").is_err());
+    assert_eq!(cached(&library), 1);
+
+    // The broken folder shares this prefix but never resolves.
+    assert_eq!(library.meeting("1790001").unwrap().id, STANDUP);
+    assert_eq!(cached(&library), 2);
+    // Earlier lookups stay cached rather than reloading.
+    assert!(Arc::ptr_eq(&weekly, &library.meeting(WEEKLY).unwrap()));
+
+    // `Meeting` is not `Debug`, so `unwrap_err` would not compile here.
+    let ambiguous = library
+        .meeting("179000")
+        .err()
+        .expect("an ambiguous prefix is refused")
+        .to_string();
+    assert!(ambiguous.contains("matches 3 meetings"), "{ambiguous}");
+}
+
+#[test]
 fn a_held_lock_marks_the_meeting_in_progress() {
     let root = std::env::temp_dir().join(format!(
         "hex-meeting-query-{}-{}",
@@ -717,6 +745,8 @@ fn parses_times_offsets_and_words() {
     assert_eq!(soundex("dax"), soundex("dack"));
     assert_ne!(soundex("dax"), soundex("max"));
     assert_eq!(fold("Café DAX"), "cafe dax");
+    // Non-ASCII still lowercases, then drops accents and compatibility forms.
+    assert_eq!(fold("ÉCOLE Ｋｅｙ ﬁle Ångström"), "ecole key file angstrom");
     assert_eq!(edit_distance("cron", "corn", 1), Some(1));
     assert_eq!(edit_distance("cron", "crane", 1), None);
 }
@@ -877,4 +907,173 @@ fn chapters_list_spans_and_lines_and_say_when_there_are_none() {
         "{none}"
     );
     assert!(chaptered.chapters("missing", NOW).is_err());
+}
+
+#[test]
+fn imported_meetings_render_speaker_consistently_across_export_query_chapters_and_search() {
+    let root = std::env::temp_dir().join(format!("hex-imported-markdown-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let id = "1790004000000-2001";
+    let dir = root.join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let manifest = MeetingManifest {
+        schema_version: 1,
+        id: id.into(),
+        title: "Imported interview".into(),
+        provisional_title: None,
+        title_source: Some(crate::meeting::TitleSource::User),
+        created_at_ms: 1_790_004_000_000,
+        ended_at_ms: Some(1_790_004_060_000),
+        duration_ms: Some(60_000),
+        app: None,
+        calendar: None,
+        status: MeetingStatus::Complete,
+        system: crate::meeting::TrackManifest::default(),
+        microphone: crate::meeting::TrackManifest::default(),
+        echo_suppressed_utterances: 0,
+        notes: None,
+        notes_error: None,
+        notes_export_path: None,
+        notes_export_sha256: None,
+        notes_export_removed: false,
+        live_transcription_error: None,
+        export_path: None,
+        export_sha256: None,
+        export_error: None,
+        error: None,
+        chapters: vec![Chapter {
+            title: "Opening".into(),
+            summary: "Intro notes.".into(),
+            start_ms: 0,
+        }],
+        tags: Vec::new(),
+        chapters_refined: true,
+        retention_applies: false,
+        audio_removed_at_ms: None,
+        transcript_language: None,
+        imported: true,
+        speakers: Default::default(),
+        diarizer_version: None,
+        warnings: Vec::new(),
+    };
+    let entries = vec![
+        TranscriptEntry {
+            source: MeetingSource::System,
+            start_ms: 1_000,
+            end_ms: 2_000,
+            text: "  Hello   ".into(),
+            speaker: None,
+        },
+        TranscriptEntry {
+            source: MeetingSource::System,
+            start_ms: 3_000,
+            end_ms: 4_000,
+            text: ", welcome to the podcast.".into(),
+            speaker: None,
+        },
+        TranscriptEntry {
+            source: MeetingSource::Microphone,
+            start_ms: 10_000,
+            end_ms: 12_000,
+            text: "Thanks for having me on the roadmap episode.".into(),
+            speaker: None,
+        },
+    ];
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let ndjson = entries
+        .iter()
+        .map(|entry| format!("{}\n", serde_json::to_string(entry).unwrap()))
+        .collect::<String>();
+    fs::write(dir.join("transcript.ndjson"), ndjson).unwrap();
+    let exported = super::super::markdown::render_document(&manifest, &entries);
+    fs::write(dir.join("transcript.md"), &exported).unwrap();
+
+    assert!(
+        exported.contains("**Speaker** · 00:01\nHello, welcome to the podcast."),
+        "{exported}"
+    );
+    assert!(
+        exported.contains("**Speaker** · 00:10\nThanks for having me on the roadmap episode."),
+        "{exported}"
+    );
+    assert!(
+        !exported.contains("**You**") && !exported.contains("**Them**"),
+        "{exported}"
+    );
+
+    let lib = Library::new(&root);
+    let md = lib.markdown(id, OffsetRange::default(), NOW).unwrap();
+    assert!(
+        md.contains("**Speaker** · 00:01\nHello, welcome to the podcast."),
+        "{md}"
+    );
+    assert!(
+        md.contains("**Speaker** · 00:10\nThanks for having me on the roadmap episode."),
+        "{md}"
+    );
+    assert!(!md.contains("**You**") && !md.contains("**Them**"), "{md}");
+
+    let chapter_md = lib.chapter_markdown(id, 1, NOW).unwrap();
+    assert!(
+        chapter_md.contains("**Speaker** · 00:01\nHello, welcome to the podcast."),
+        "{chapter_md}"
+    );
+    assert!(
+        !chapter_md.contains("**You**") && !chapter_md.contains("**Them**"),
+        "{chapter_md}"
+    );
+
+    let transcript = lib
+        .transcript(
+            &TranscriptQuery {
+                meeting_id: id.into(),
+                start: None,
+                end: None,
+                speaker: None,
+                max_chars: 20_000,
+                cursor: None,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert!(
+        transcript.contains("] Speaker: Hello, welcome to the podcast."),
+        "{transcript}"
+    );
+    assert!(
+        !transcript.contains("] You:") && !transcript.contains("] Them:"),
+        "{transcript}"
+    );
+
+    let search = lib
+        .search(
+            &SearchQuery {
+                query: "roadmap".into(),
+                since: None,
+                until: None,
+                meeting_id: Some(id.into()),
+                limit: 10,
+                fuzzy: false,
+                include_in_progress: true,
+                vocabulary: Vec::new(),
+                tag: None,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert!(search.contains("· Speaker ·"), "{search}");
+    assert!(search.contains("before (Speaker 00:01):"), "{search}");
+    assert!(
+        !search.contains("· You ·") && !search.contains("· Them ·"),
+        "{search}"
+    );
+
+    let listed = list(&lib, true);
+    assert!(listed.contains("participants: Speaker"), "{listed}");
+
+    fs::remove_dir_all(&root).unwrap();
 }

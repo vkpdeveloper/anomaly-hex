@@ -24,16 +24,12 @@ use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWLP_HINSTANCE, GetSystemMetrics, GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-    LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW,
-    WM_NCDESTROY, WM_SETICON, WM_SETTINGCHANGE,
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SETTINGCHANGE};
 
 use crate::app_settings::AppSettings;
 use crate::control::{CaptureAction, ControlError, ControlReply, Pane};
@@ -42,14 +38,23 @@ use crate::desktop::host::{
     DesktopUpdateStatus,
 };
 use crate::desktop::tray_icon;
-use crate::desktop::tray_menu::{TrayCommand, TrayView};
+use crate::desktop::tray_menu::{ScreenRecordingTray, TrayCommand, TrayView};
 use crate::history::History;
 use crate::rune_ui::Ui;
 use crate::transcription::models::TranscriptionModelId;
 use crate::windows::app::WindowsDesktopHost;
 
-/// How often the runtime refreshes the listener while nothing is asked.
+/// How often the runtime refreshes while the listener, model preparation, or an
+/// automatic model switch is active.
 const RUNTIME_TICK: Duration = Duration::from_millis(250);
+/// How often the runtime refreshes while the Settings window is open but the
+/// listener is idle.
+const WINDOW_IDLE_TICK: Duration = Duration::from_secs(1);
+/// How often the runtime wakes when completely idle in the tray (window closed,
+/// listener off, no preparation). Requests from the tray, window, and local API
+/// wake it immediately; this only polls for external `settings.json` edits and
+/// updater state transitions.
+const TRAY_IDLE_TICK: Duration = Duration::from_secs(10);
 
 /// What the window asks the runtime, in the Linux service's vocabulary so
 /// the shared panes send the same requests on both platforms.
@@ -71,6 +76,9 @@ pub(crate) enum Request {
         language: String,
     },
     CancelModel,
+    /// Labs › Model switch shortcut, or `hex model switch`: swap the
+    /// dictation model with the saved other one, installed only.
+    SwapModel,
     /// The window saved `settings.json`; adopt it.
     ReloadSettings,
     /// The tray's Enable / Disable Hex.
@@ -79,6 +87,9 @@ pub(crate) enum Request {
     PasteLast,
     /// The window's Quit Hex: stop the listener, then end the app.
     Quit,
+    /// Wakes the runtime loop after a window visibility transition so its poll
+    /// cadence adjusts immediately.
+    Wake,
 }
 
 /// A shortcut the listener registers.
@@ -97,6 +108,13 @@ pub(crate) enum ShortcutTarget {
     /// Labs › Second dictation shortcut: another key that dictates exactly
     /// like the dictation shortcut.
     SecondDictation,
+    /// Labs › Model switch shortcut: swaps the dictation model with the
+    /// saved other one.
+    ModelSwitch,
+    /// Labs › Meeting shortcut: starts or stops recording a meeting.
+    Meeting,
+    /// Labs › Screen recording shortcut: toggles the standalone recording.
+    ScreenshotRecord,
     /// Toggle mode's cancel shortcut.
     Cancel,
 }
@@ -125,6 +143,7 @@ struct Shared {
     wakers: Mutex<Vec<Wake>>,
     /// Where `hex` dictation commands go while a listener runs.
     listener: Mutex<Option<mpsc::Sender<crate::windows::dictation::ListenerCommand>>>,
+    window_open: AtomicBool,
 }
 
 /// The window's connection to the runtime thread.
@@ -153,6 +172,12 @@ impl RuntimeHandle {
     /// Wakes `wake` after every publication.
     pub(crate) fn subscribe(&self, wake: Wake) {
         lock(&self.shared.wakers).push(wake);
+    }
+
+    pub(crate) fn set_window_open(&self, open: bool) {
+        if self.shared.window_open.swap(open, Ordering::AcqRel) != open {
+            let _ = self.requests.send(Request::Wake);
+        }
     }
 }
 
@@ -190,15 +215,22 @@ pub fn open(event_path: PathBuf, shutdown: &'static AtomicBool, start_hidden: bo
         .inspect_err(|error| tracing::warn!(%error, "could not open retained history"))
         .ok();
     crate::windows::gpu_fallback::watch();
+    // Apply the embedded Win32 icon resource (id 1) to every window Rune creates.
+    rune::set_app_icon_resource(1);
     let mut app = crate::rune_ui::app(Default::default())
         .args(crate::rune_ui::window_args())
         .on_quit(quit_hook)
         .on_window(|window| {
             WINDOW.with(|current| *current.borrow_mut() = Some(window.clone()));
+            // Before the window can come to the front: raw keyboard input
+            // there silences NVDA's and other apps' keyboard hooks (#3348).
+            crate::windows::raw_input::stop_raw_keyboard_input();
+            if let Some(rt) = runtime() {
+                rt.set_window_open(true);
+            }
             let _ = window.with_raw_handle(|handle| {
                 if let rune::raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw() {
                     let hwnd = handle.hwnd.get() as HWND;
-                    apply_window_icon(hwnd);
                     blend_title_bar(hwnd);
                 }
             });
@@ -249,6 +281,7 @@ pub fn open(event_path: PathBuf, shutdown: &'static AtomicBool, start_hidden: bo
     };
     let (requests, receiver) = mpsc::channel();
     let shared = Arc::new(Shared::default());
+    shared.window_open.store(!start_hidden, Ordering::Release);
     RUNTIME
         .set(RuntimeHandle {
             requests: requests.clone(),
@@ -384,6 +417,7 @@ fn run_runtime(
     let mut tray_view = None;
     let mut tray_meetings = None;
     let mut tray_dictation_audio = None;
+    let mut tray_screen_recording = None;
     indicator.set_position(settings.indicator_position);
     let mut host = WindowsDesktopHost::new(
         event_path,
@@ -394,11 +428,26 @@ fn run_runtime(
         dictations,
         processing,
     );
+    // Publish the initial state immediately before waiting so the tray and
+    // window never wait a full idle tick to see the first snapshot.
+    let mut initial = true;
     loop {
-        let mut next = match requests.recv_timeout(RUNTIME_TICK) {
-            Ok(request) => Some(request),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => break,
+        let mut next = if initial {
+            initial = false;
+            requests.try_recv().ok()
+        } else {
+            let wait = if host.is_active() {
+                RUNTIME_TICK
+            } else if shared.window_open.load(Ordering::Acquire) {
+                WINDOW_IDLE_TICK
+            } else {
+                TRAY_IDLE_TICK
+            };
+            match requests.recv_timeout(wait) {
+                Ok(request) => Some(request),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
         };
         let mut quit = false;
         while let Some(request) = next {
@@ -440,9 +489,15 @@ fn run_runtime(
         let dictation_audio = if tray.is_some() && crate::labs::copy_dictation_audio() {
             Some(
                 host.history()
-                    .and_then(|history| history.newest_recording(crate::history::now_ms()))
+                    .as_ref()
+                    .and_then(crate::history::recordings::newest_copyable)
                     .is_some(),
             )
+        } else {
+            None
+        };
+        let screen_recording = if tray.is_some() {
+            screen_recording_tray(&published.settings)
         } else {
             None
         };
@@ -450,10 +505,12 @@ fn run_runtime(
             && (changed
                 || tray_view.is_none()
                 || tray_meetings != meetings
-                || tray_dictation_audio != dictation_audio)
+                || tray_dictation_audio != dictation_audio
+                || tray_screen_recording != screen_recording)
         {
             tray_meetings = meetings;
             tray_dictation_audio = dictation_audio;
+            tray_screen_recording = screen_recording;
             let view = tray_view_for(&published, dictation_audio);
             if tray_view.as_ref() != Some(&view) {
                 tray.set_tooltip(view.tooltip());
@@ -609,6 +666,10 @@ impl crate::control::host::Host for WindowsControl {
         })
     }
 
+    fn model_switch(&self) -> std::result::Result<(), ControlError> {
+        self.send(Request::SwapModel)
+    }
+
     fn cancel_model(&self) {
         let _ = self.runtime.send(Request::CancelModel);
     }
@@ -621,8 +682,8 @@ impl crate::control::host::Host for WindowsControl {
         let format = |error: color_eyre::Report| format!("{error:#}");
         Some(match enabled {
             None => crate::windows::login_item::is_enabled().map_err(format),
-            Some(enabled) => crate::windows::login_item::set_enabled(enabled)
-                .and_then(|()| crate::windows::login_item::is_enabled())
+            Some(enabled) => crate::windows::login_item::set_status(enabled)
+                .map(|status| status == crate::desktop::login_item::LoginItemStatus::Enabled)
                 .map_err(format),
         })
     }
@@ -681,11 +742,35 @@ impl crate::control::host::Host for WindowsControl {
 // ---------------------------------------------------------------------------
 // The tray and the window icon
 
+/// The screen recording state the tray shows for `settings`: Recording while
+/// a standalone clip records, Idle while the Lab is on, and `None` otherwise.
+fn screen_recording_tray(settings: &AppSettings) -> Option<ScreenRecordingTray> {
+    #[cfg(hex_capture)]
+    {
+        if crate::capture_host::snapshot()
+            .recording
+            .is_some_and(|recording| recording.clip)
+        {
+            Some(ScreenRecordingTray::Recording)
+        } else if settings.screen_recording_on() {
+            Some(ScreenRecordingTray::Idle)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(hex_capture))]
+    {
+        let _ = settings;
+        None
+    }
+}
+
 /// What the tray shows for what the runtime published.
 fn tray_view_for(published: &Published, dictation_audio: Option<bool>) -> TrayView {
     TrayView {
         meetings: crate::meeting::runtime::tray_state(),
         dictation_audio,
+        screen_recording: screen_recording_tray(&published.settings),
         ..TrayView::new(
             published.listener.running,
             published.state,
@@ -696,33 +781,6 @@ fn tray_view_for(published: &Published, dictation_audio: Option<bool>) -> TrayVi
                 crate::transcription::models::is_installed,
             ),
         )
-    }
-}
-
-/// Gives the window the executable's embedded icon (resource 1, see
-/// build.rs) for the taskbar, Alt-Tab, and the caption, so they match the
-/// exe in Explorer and Task Manager. Windows picks the frame that fits each
-/// size and DPI.
-fn apply_window_icon(hwnd: HWND) {
-    const APP_ICON: u16 = 1;
-    unsafe {
-        let module = GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) as HINSTANCE;
-        for (kind, width, height) in [
-            (ICON_SMALL, SM_CXSMICON, SM_CYSMICON),
-            (ICON_BIG, SM_CXICON, SM_CYICON),
-        ] {
-            let icon = LoadImageW(
-                module,
-                APP_ICON as usize as *const u16,
-                IMAGE_ICON,
-                GetSystemMetrics(width),
-                GetSystemMetrics(height),
-                LR_DEFAULTCOLOR,
-            );
-            if !icon.is_null() {
-                SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
-            }
-        }
     }
 }
 
@@ -950,20 +1008,43 @@ fn create_tray(window: rune::AppHandle<Ui>) -> Result<rune::Tray> {
                 }
             }
             Some(TrayCommand::CopyLastDictationAudio) => {
-                if !(crate::labs::copy_dictation_audio() && crate::labs::keep_recordings()) {
+                if !crate::labs::copy_dictation_audio() {
                     return;
                 }
-                let copied = runtime()
-                    .and_then(|runtime| runtime.history())
-                    .and_then(|history| history.newest_recording(crate::history::now_ms()))
-                    .ok_or_else(|| eyre!("no dictation with kept audio is in History"))
-                    .and_then(|path| {
-                        crate::history::recordings::copy_to_clipboard(&path)
-                            .map_err(|error| eyre!("{error:#}"))
-                    });
-                if let Err(error) = copied {
+                if let Err(error) = crate::history::recordings::copy_newest(
+                    runtime().and_then(|runtime| runtime.history()).as_ref(),
+                ) {
                     tracing::warn!(%error, "could not copy the last dictation's audio");
                 }
+            }
+            Some(command @ (TrayCommand::RecordScreen | TrayCommand::StopScreenRecording)) => {
+                #[cfg(hex_capture)]
+                {
+                    let recording = crate::capture_host::snapshot()
+                        .recording
+                        .is_some_and(|recording| recording.clip);
+                    let allowed = match command {
+                        TrayCommand::RecordScreen => {
+                            !recording && crate::app_settings::screen_recording_on()
+                        }
+                        TrayCommand::StopScreenRecording => recording,
+                        _ => false,
+                    };
+                    if allowed && !crate::capture_host::toggle_screen_recording() {
+                        tracing::warn!(
+                            ?command,
+                            "the tray action could not toggle screen recording"
+                        );
+                    }
+                }
+                #[cfg(not(hex_capture))]
+                let _ = command;
+                if let Some(runtime) = runtime() {
+                    let _ = runtime.send(Request::Wake);
+                }
+            }
+            Some(TrayCommand::OpenRecordingsFolder) => {
+                crate::desktop::tray_menu::open_recordings_folder();
             }
             Some(command) => {
                 let Some(runtime) = runtime() else { return };
@@ -991,7 +1072,10 @@ fn create_tray(window: rune::AppHandle<Ui>) -> Result<rune::Tray> {
                     | TrayCommand::RecordMeeting
                     | TrayCommand::StopMeeting
                     | TrayCommand::CopyLastMeeting
-                    | TrayCommand::CopyLastDictationAudio => return,
+                    | TrayCommand::CopyLastDictationAudio
+                    | TrayCommand::RecordScreen
+                    | TrayCommand::StopScreenRecording
+                    | TrayCommand::OpenRecordingsFolder => return,
                 };
                 let _ = runtime.send(request);
             }

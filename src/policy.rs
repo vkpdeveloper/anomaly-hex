@@ -1,10 +1,14 @@
-//! Feature locks an organization sets through managed preferences (macOS
-//! configuration profiles) in the `anomaly.hex` domain: `DisableMeetings`,
-//! `DisableAnnotate`, `DisableOpenCodeProcessing`, `DisableTransforms`, and
-//! `DisableLabs`, plus `RestrictTransformsToLoopback`, which keeps
-//! transformations on but holds their `fetch` to this computer and runs no
-//! programs. Only a value the profile forces counts, so a key a person
-//! wrote with `defaults write` locks nothing. Other OSes have no locks.
+//! Feature locks an organization sets: `DisableMeetings`, `DisableAnnotate`,
+//! `DisableOpenCodeProcessing`, `DisableTransforms`, and `DisableLabs`, plus
+//! `RestrictTransformsToLoopback`, which keeps transformations on but holds
+//! their `fetch` to this computer and runs no programs.
+//!
+//! On macOS they are managed preferences (configuration profiles) in the
+//! `anomaly.hex` domain, and only a value the profile forces counts, so a key
+//! a person wrote with `defaults write` locks nothing. On Windows they are
+//! nonzero DWORDs under `HKLM\SOFTWARE\Policies\Anomaly\Hex` (where
+//! `DisableUpdates` lives); only the machine-wide hive counts, since a person
+//! can write their own `HKCU`. Linux has no locks.
 //!
 //! The policy is read once per process. A locked feature reads as off
 //! everywhere without its saved setting changing: `AppSettings` turns its
@@ -47,7 +51,8 @@ impl Lock {
         Self::LoopbackTransforms,
     ];
 
-    /// Its key in the `anomaly.hex` managed preferences.
+    /// Its key in the `anomaly.hex` managed preferences (macOS) and its
+    /// value name under the machine-wide policy key (Windows).
     pub const fn key(self) -> &'static str {
         match self {
             Self::Meetings => "DisableMeetings",
@@ -86,7 +91,7 @@ impl Policy {
     /// This process's policy, read once.
     pub fn current() -> Self {
         // A UI test can force a policy on its own thread, so a locked row is
-        // exercised without a managed Mac. Only Linux renders the panes
+        // exercised without a managed computer. Only Linux renders the panes
         // tests, so only there does the override exist.
         #[cfg(all(test, target_os = "linux"))]
         if let Some(forced) = FORCED_FOR_TEST.with(|slot| *slot.borrow()) {
@@ -137,24 +142,14 @@ impl Policy {
         ForcedPolicy
     }
 
-    /// The lock on a Labs feature: Labs, Meetings for Meetings, Annotate for
-    /// Annotate's labs, or OpenCode processing for a voice prompt.
+    /// The lock on a Labs feature: its feature-specific lock (Meetings for
+    /// every Meetings-group lab, Annotate for every Annotate-group lab, or
+    /// OpenCode processing for a voice prompt) when active, otherwise Labs.
     pub fn labs_lock(self, feature: crate::labs::Feature) -> Option<Lock> {
-        if feature == crate::labs::Feature::Meetings && self.locks(Lock::Meetings) {
-            return Some(Lock::Meetings);
-        }
-        if matches!(
-            feature,
-            crate::labs::Feature::AnnotateReplay
-                | crate::labs::Feature::AnnotatePointerScreen
-                | crate::labs::Feature::AnnotateAgentTools
-                | crate::labs::Feature::AnnotateAgentInstall
-        ) && self.locks(Lock::Annotate)
+        if let Some(lock) = feature.lock()
+            && self.locks(lock)
         {
-            return Some(Lock::Annotate);
-        }
-        if feature == crate::labs::Feature::VoicePrompt && self.locks(Lock::OpenCodeProcessing) {
-            return Some(Lock::OpenCodeProcessing);
+            return Some(lock);
         }
         self.locks(Lock::Labs).then_some(Lock::Labs)
     }
@@ -165,6 +160,7 @@ impl Policy {
             return self.labs_lock(feature);
         }
         let lock = match name {
+            "meetings.enabled" => Lock::Meetings,
             "capture.enabled" => Lock::Annotate,
             "labs.app_model_switching" => Lock::Labs,
             _ => return None,
@@ -172,35 +168,24 @@ impl Policy {
         self.locks(lock).then_some(lock)
     }
 
-    /// The switches `lock` holds off in `settings`.
-    fn switches(settings: &mut AppSettings, lock: Lock) -> Vec<&mut bool> {
-        match lock {
-            Lock::Meetings => vec![&mut settings.meetings.enabled],
-            #[cfg(hex_capture)]
-            Lock::Annotate => vec![
-                &mut settings.capture.enabled,
-                &mut settings.labs.annotate_replay,
-                &mut settings.labs.annotate_pointer_screen,
-                &mut settings.labs.annotate_agent_tools,
-                &mut settings.labs.annotate_agent_install,
-            ],
-            #[cfg(not(hex_capture))]
-            Lock::Annotate => Vec::new(),
-            // `meetings.summaries` is a choice, not a switch; see `enforce`.
-            // A voice prompt is one of the OpenCode requests the lock stops.
-            Lock::OpenCodeProcessing => vec![&mut settings.labs.voice_prompt],
-            Lock::Transforms | Lock::LoopbackTransforms => Vec::new(),
-            Lock::Labs => crate::labs::Feature::switches(settings),
-        }
-    }
-
     /// Turns every locked switch off in memory.
     pub fn enforce(self, settings: &mut AppSettings) {
-        for lock in Lock::ALL.into_iter().filter(|lock| self.locks(*lock)) {
-            for switch in Self::switches(settings, lock) {
-                *switch = false;
+        for feature in crate::labs::Feature::ALL {
+            if self.labs_lock(feature).is_some() {
+                feature.set_field(settings, false);
             }
         }
+        if self.locks(Lock::Labs) {
+            settings.labs.app_model_switching = false;
+        }
+        if self.locks(Lock::Meetings) {
+            settings.meetings.enabled = false;
+        }
+        #[cfg(hex_capture)]
+        if self.locks(Lock::Annotate) {
+            settings.capture.enabled = false;
+        }
+        // `meetings.summaries` is a choice, not a switch.
         if self.locks(Lock::OpenCodeProcessing)
             && settings.meetings.summaries == MeetingSummaries::OpenCode
         {
@@ -211,14 +196,20 @@ impl Policy {
     /// Puts the saved values of the locked switches back into `settings`
     /// before it is written, so a lock never changes the file.
     pub fn keep_saved(self, settings: &mut AppSettings, saved: &AppSettings) {
-        let mut saved = saved.clone();
-        for lock in Lock::ALL.into_iter().filter(|lock| self.locks(*lock)) {
-            for (switch, value) in Self::switches(settings, lock)
-                .into_iter()
-                .zip(Self::switches(&mut saved, lock))
-            {
-                *switch = *value;
+        for feature in crate::labs::Feature::ALL {
+            if self.labs_lock(feature).is_some() {
+                feature.set_field(settings, feature.on(saved));
             }
+        }
+        if self.locks(Lock::Labs) {
+            settings.labs.app_model_switching = saved.labs.app_model_switching;
+        }
+        if self.locks(Lock::Meetings) {
+            settings.meetings.enabled = saved.meetings.enabled;
+        }
+        #[cfg(hex_capture)]
+        if self.locks(Lock::Annotate) {
+            settings.capture.enabled = saved.capture.enabled;
         }
         if self.locks(Lock::OpenCodeProcessing)
             && settings.meetings.summaries == MeetingSummaries::Off
@@ -232,7 +223,7 @@ impl Policy {
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
     /// The policy a test forced on this thread ([`Policy::forced_for_test`]),
-    /// read ahead of the process's own so a locked row needs no managed Mac.
+    /// read ahead of the process's own so a locked row needs no managed computer.
     static FORCED_FOR_TEST: std::cell::RefCell<Option<Policy>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -269,7 +260,25 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+mod platform {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+
+    /// The policy key `DisableUpdates` already lives under.
+    const POLICY_KEY: &str = r"SOFTWARE\Policies\Anomaly\Hex";
+
+    /// Whether the machine-wide policy sets `key` to a nonzero DWORD. `HKCU`
+    /// is ignored: a person can write their own hive, so it locks nothing.
+    pub fn forced(key: &str) -> bool {
+        RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(POLICY_KEY)
+            .and_then(|policies| policies.get_value::<u32, _>(key))
+            .is_ok_and(|value| value != 0)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod platform {
     pub fn forced(_key: &str) -> bool {
         false
@@ -323,6 +332,136 @@ mod tests {
         );
         let labs = Policy::default().with(Lock::Labs);
         assert_eq!(labs.labs_lock(feature), Some(Lock::Labs));
+    }
+
+    /// No Meetings-group lab may escape DisableMeetings: every one reports
+    /// `Lock::Meetings` from `labs_lock` and `setting_lock` (including companion
+    /// keys), is forced off by `enforce`, and is preserved by `keep_saved`.
+    #[test]
+    fn every_meetings_group_lab_is_locked_by_disable_meetings() {
+        use crate::labs::{Feature, Group};
+        let meetings = Policy::default().with(Lock::Meetings);
+        let meetings_features: Vec<_> = Feature::ALL
+            .into_iter()
+            .filter(|feature| feature.group() == Group::Meetings)
+            .collect();
+        assert!(meetings_features.contains(&Feature::MeetingShortcut));
+        assert!(meetings_features.contains(&Feature::MeetingAudioSource));
+
+        let mut saved = AppSettings::default();
+        saved.meetings.enabled = true;
+        for &feature in &meetings_features {
+            assert_eq!(
+                meetings.labs_lock(feature),
+                Some(Lock::Meetings),
+                "{} escaped DisableMeetings in labs_lock",
+                feature.name()
+            );
+            assert_eq!(
+                meetings.setting_lock(feature.settings_key()),
+                Some(Lock::Meetings),
+                "{} escaped DisableMeetings in setting_lock",
+                feature.settings_key()
+            );
+            for extra in feature.extra_settings_keys() {
+                assert_eq!(
+                    meetings.setting_lock(extra),
+                    Some(Lock::Meetings),
+                    "companion key {extra} escaped DisableMeetings"
+                );
+            }
+            feature.set_field(&mut saved, true);
+        }
+
+        let mut loaded = saved.clone();
+        meetings.enforce(&mut loaded);
+        assert!(!loaded.meetings.enabled);
+        for &feature in &meetings_features {
+            assert!(
+                !feature.on(&loaded),
+                "{} remained on after DisableMeetings enforce",
+                feature.name()
+            );
+        }
+
+        let mut written = loaded.clone();
+        meetings.keep_saved(&mut written, &saved);
+        assert_eq!(written.meetings.enabled, saved.meetings.enabled);
+        for &feature in &meetings_features {
+            assert!(
+                feature.on(&written),
+                "{} was not restored by DisableMeetings keep_saved",
+                feature.name()
+            );
+        }
+    }
+
+    /// No Annotate-group lab may escape DisableAnnotate: every one reports
+    /// `Lock::Annotate` from `labs_lock` and `setting_lock` (including companion
+    /// keys), is forced off by `enforce`, and is preserved by `keep_saved`.
+    #[test]
+    fn every_annotate_group_lab_is_locked_by_disable_annotate() {
+        use crate::labs::{Feature, Group};
+        let annotate = Policy::default().with(Lock::Annotate);
+        let annotate_features: Vec<_> = Feature::ALL
+            .into_iter()
+            .filter(|feature| feature.group() == Group::Annotate)
+            .collect();
+        assert!(annotate_features.contains(&Feature::CopyCaptureZip));
+        assert!(annotate_features.contains(&Feature::AnnotateAgentTools));
+        assert!(annotate_features.contains(&Feature::AnnotateAgentInstall));
+        assert!(annotate_features.contains(&Feature::AnnotateReplay));
+        assert!(annotate_features.contains(&Feature::AnnotatePointerScreen));
+        assert!(annotate_features.contains(&Feature::GnomeAnnotate));
+        assert!(annotate_features.contains(&Feature::Screenshots));
+
+        let mut saved = AppSettings::default();
+        for &feature in &annotate_features {
+            assert_eq!(
+                annotate.labs_lock(feature),
+                Some(Lock::Annotate),
+                "{} escaped DisableAnnotate in labs_lock",
+                feature.name()
+            );
+            assert_eq!(
+                annotate.setting_lock(feature.settings_key()),
+                Some(Lock::Annotate),
+                "{} escaped DisableAnnotate in setting_lock",
+                feature.settings_key()
+            );
+            for extra in feature.extra_settings_keys() {
+                assert_eq!(
+                    annotate.setting_lock(extra),
+                    Some(Lock::Annotate),
+                    "companion key {extra} escaped DisableAnnotate"
+                );
+            }
+            feature.set_field(&mut saved, true);
+        }
+
+        let mut loaded = saved.clone();
+        annotate.enforce(&mut loaded);
+        for &feature in &annotate_features {
+            assert!(
+                !feature.on(&loaded),
+                "{} remained on after DisableAnnotate enforce",
+                feature.name()
+            );
+        }
+        #[cfg(hex_capture)]
+        assert!(!loaded.capture.enabled);
+
+        let mut written = loaded.clone();
+        annotate.keep_saved(&mut written, &saved);
+        for &feature in &annotate_features {
+            assert!(
+                feature.on(&written),
+                "{} was not restored by DisableAnnotate keep_saved",
+                feature.name()
+            );
+        }
+        #[cfg(hex_capture)]
+        assert_eq!(written.capture.enabled, saved.capture.enabled);
     }
 
     /// An organization's DisableAnnotate lock reaches the agent tools lab: the
@@ -461,7 +600,15 @@ mod tests {
         assert_eq!(meetings.setting_lock("labs.live_text"), None);
         let labs = Policy::default().with(Lock::Labs);
         assert_eq!(labs.setting_lock("labs.live_text"), Some(Lock::Labs));
-        assert_eq!(labs.setting_lock("meetings.enabled"), Some(Lock::Labs));
+        assert_eq!(labs.setting_lock("meetings.enabled"), None);
+        assert_eq!(
+            labs.setting_lock("labs.meeting_audio_source"),
+            Some(Lock::Labs)
+        );
+        assert_eq!(
+            meetings.setting_lock("labs.meeting_audio_source"),
+            Some(Lock::Meetings)
+        );
         assert_eq!(labs.setting_lock("pause_browser_media"), Some(Lock::Labs));
         assert_eq!(labs.setting_lock("sound_effects"), None);
         // A choice that is only partly locked: `hex settings` refuses

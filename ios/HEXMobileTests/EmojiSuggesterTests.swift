@@ -135,6 +135,80 @@ final class EmojiSuggesterTests: XCTestCase {
         XCTAssertEqual(strip("at 7 "), [])
         // A word several emoji only describe offers none.
         XCTAssertEqual(strip("face "), [])
+        // Hex's chat words, best first; an emoji only part of the word's names (🚒 "fire
+        // engine", ❤️‍🔥 "heart on fire") never joins them.
+        XCTAssertEqual(strip("heart "), ["❤️", "💕", "💖"])
+        XCTAssertEqual(strip("fire "), ["🔥"])
+        XCTAssertEqual(strip("smile "), ["😊", "😄"])
+    }
+
+    func testTheWordBeingTypedHasTheFinishedWordsEmoji() throws {
+        func word(_ text: String, _ language: String = "en") throws -> [String] {
+            let library = try self.library(language)
+            return EmojiSuggester.forWord(text, library: library, limit: 1).map { library.entries[$0].emoji }
+        }
+        XCTAssertEqual(try word("pizza"), ["🍕"])
+        XCTAssertEqual(try word("pizzas"), ["🍕"], "a plural is the word")
+        XCTAssertEqual(try word("piz"), [], "a prefix is not")
+        XCTAssertEqual(try word("the"), [], "nor a stopword")
+        XCTAssertEqual(try word("face"), [], "nor a word several emoji only describe")
+        XCTAssertEqual(try word("fuego", "es"), ["🔥"], "an emoji's whole name in the keyboard's language, though other emoji share it")
+        XCTAssertEqual(try word("katze", "de"), ["🐈"])
+        XCTAssertEqual(try word("sun"), ["☀️"])
+        XCTAssertEqual(try word("heart"), ["❤️"], "a chat word, though 45 emoji share it")
+        XCTAssertEqual(try word("heart", "de"), ["❤️"], "English chat words on every layout")
+    }
+
+    /// X and TestFlight: Apple's keyboard offers the emoji as you type its name; Hex offered it
+    /// only after the space. The strip now offers it while the word is typed: in the next
+    /// empty slot or the right slot's place, never in place of what you typed, the word space
+    /// puts in or your own words, never while space would put in another word, and only in a
+    /// field that takes emoji.
+    func testTheStripOffersTheEmojiOfTheWordBeingTyped() throws {
+        let suite = "anomaly.hex.tests.emoji-typed"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func view(_ text: String, emoji: Bool = true, field: (FixtureTextTarget) -> Void = { _ in }) -> FullKeyboardView {
+            let target = FixtureTextTarget(text: text)
+            target.autocapitalizationType = UITextAutocapitalizationType.none
+            field(target)
+            let view = FullKeyboardView(model: KeyboardViewModel(), target: target)
+            view.emojiOverride = emoji
+            view.makeEmojiUsage = { EmojiUsageStore(defaults: defaults) }
+            view.refreshEmojiKey()
+            view.engine.configureForField()
+            return view
+        }
+        let literal = KeyboardSuggestion(displayText: "“smile”", replacement: "smile", kind: .keepLiteral)
+        let smiles = KeyboardSuggestion(displayText: "smiles", replacement: "smiles", kind: .primary(autoReplace: false))
+        let smiled = KeyboardSuggestion(displayText: "smiled", replacement: "smiled", kind: .secondary)
+        let chip = KeyboardSuggestion(displayText: "😊", replacement: "😊", kind: .emoji)
+
+        let typing = view("we smile")
+        XCTAssertTrue(typing.withTypedWordEmoji(typing.engine.suggestions)?.contains(chip) == true, "\(typing.engine.suggestions)")
+        XCTAssertEqual(typing.withTypedWordEmoji([literal, smiles, smiled]), [literal, smiles, chip], "the right slot's word goes")
+        XCTAssertEqual(typing.withTypedWordEmoji([literal]), [literal, chip], "an empty slot first")
+        let fix = KeyboardSuggestion(displayText: "smiled", replacement: "smiled", kind: .primary(autoReplace: true))
+        XCTAssertNil(typing.withTypedWordEmoji([literal, fix, smiles]), "never while space puts in another word")
+        let same = KeyboardSuggestion(displayText: "smile", replacement: "smile", kind: .primary(autoReplace: true))
+        XCTAssertEqual(typing.withTypedWordEmoji([literal, same, smiled]), [literal, same, chip])
+        typing.engine.autocorrect.setVocabulary(["Smiley"])
+        let yours = KeyboardSuggestion(displayText: "Smiley", replacement: "Smiley", kind: .secondary)
+        XCTAssertEqual(typing.withTypedWordEmoji([literal, smiles, yours]), [literal, chip, yours], "your own word stays")
+
+        XCTAssertNil(view("we smil").withTypedWordEmoji([literal, smiles, smiled]), "a prefix")
+        XCTAssertNil(view("we smile", emoji: false).withTypedWordEmoji([literal]), "Settings › Keyboard › Emoji off")
+        for refuse in [
+            { (t: FixtureTextTarget) in t.textContentType = .password },
+            { (t: FixtureTextTarget) in t.textContentType = .oneTimeCode },
+            { (t: FixtureTextTarget) in t.textContentType = .emailAddress },
+            { (t: FixtureTextTarget) in t.keyboardType = .URL },
+            { (t: FixtureTextTarget) in t.isSecureTextEntry = true },
+            { (t: FixtureTextTarget) in t.autocorrectionType = .no },
+        ] {
+            XCTAssertNil(view("we smile", field: refuse).withTypedWordEmoji([literal]), "a field that refuses emoji")
+        }
     }
 
     func testSearchMatchesNamesBeforeKeywords() throws {
@@ -314,8 +388,8 @@ final class EmojiSuggesterTests: XCTestCase {
             }
         }
         let below = panel.bounds.maxY - 1
-        XCTAssertEqual(panel.hitTest(CGPoint(x: 20, y: below), with: nil)?.accessibilityLabel, "Letters")
-        XCTAssertEqual(panel.hitTest(CGPoint(x: 390, y: below), with: nil)?.accessibilityLabel, "Delete")
+        XCTAssertEqual(panel.hitTest(CGPoint(x: 20, y: below), with: nil)?.accessibilityLabel, String(localized: "Letters"))
+        XCTAssertEqual(panel.hitTest(CGPoint(x: 390, y: below), with: nil)?.accessibilityLabel, String(localized: "Delete"))
         XCTAssertTrue(panel.hitTest(CGPoint(x: 200, y: grid.frame.midY), with: nil)?.isDescendant(of: grid) ?? false)
     }
 
@@ -420,26 +494,20 @@ final class EmojiSuggesterTests: XCTestCase {
         }))
     }
 
-    /// How many sentences get a sensible emoji in the top five, with the words' own emoji
-    /// (CLDR and Hex's chat words) and then with Apple's word embedding added. The README
-    /// quotes these; the floors catch a ranking that got worse.
+    /// How many sentences get a sensible emoji in the top five with the words' own emoji
+    /// (CLDR and Hex's chat words). The README quotes these; the floors catch a ranking that got worse.
     func testSentencesGetASensibleEmojiInTheTopFive() throws {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "emoji-context-sentences", withExtension: "json"))
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
         let library = try library()
 
-        let start = CACurrentMediaTime()
-        let semantic = EmojiSemanticIndex(language: "en", vocabulary: library.vocabulary)
-        let built = CACurrentMediaTime() - start
-        let neighbors: EmojiSuggester.Neighbors? = semantic.map { index in { index.neighbors(of: $0) } }
-
-        func score(_ sentences: [Sentence], _ neighbors: EmojiSuggester.Neighbors?) -> (hits: Int, top1: Int, ms: Double) {
+        func score(_ sentences: [Sentence]) -> (hits: Int, top1: Int, ms: Double) {
             var hits = 0
             var top1 = 0
             let begin = CACurrentMediaTime()
             for sentence in sentences {
                 let context = EmojiContext(before: sentence.text + " ", stopwords: library.stopwords)
-                let top = EmojiSuggester.suggestions(context: context, library: library, neighbors: neighbors, limit: 5, fill: false)
+                let top = EmojiSuggester.suggestions(context: context, library: library, neighbors: nil, limit: 5, fill: false)
                     .map { Self.plain(library.entries[$0].emoji) }
                 let accepted = Set(sentence.accept.map(Self.plain))
                 if top.contains(where: accepted.contains) { hits += 1 }
@@ -447,14 +515,10 @@ final class EmojiSuggesterTests: XCTestCase {
             }
             return (hits, top1, (CACurrentMediaTime() - begin) * 1000 / Double(max(1, sentences.count)))
         }
-        let devWords = score(fixture.dev, nil)
-        let heldWords = score(fixture.heldOut, nil)
-        let blindWords = score(fixture.blind, nil)
-        let devSemantic = score(fixture.dev, neighbors)
-        let heldSemantic = score(fixture.heldOut, neighbors)
-        let blindSemantic = score(fixture.blind, neighbors)
+        let devWords = score(fixture.dev)
+        let heldWords = score(fixture.heldOut)
+        let blindWords = score(fixture.blind)
         print("EMOJI_QUALITY words: dev \(devWords.hits)/30 (top-1 \(devWords.top1)), held-out \(heldWords.hits)/30 (top-1 \(heldWords.top1)), blind \(blindWords.hits)/\(fixture.blind.count) (top-1 \(blindWords.top1)), \(String(format: "%.2f", heldWords.ms)) ms a sentence")
-        print("EMOJI_QUALITY words + embeddings: dev \(devSemantic.hits)/30 (top-1 \(devSemantic.top1)), held-out \(heldSemantic.hits)/30 (top-1 \(heldSemantic.top1)), blind \(blindSemantic.hits)/\(fixture.blind.count) (top-1 \(blindSemantic.top1)), \(String(format: "%.2f", heldSemantic.ms)) ms a sentence, index built in \(String(format: "%.0f", built * 1000)) ms (\(semantic?.vocabularySize ?? 0) words)")
         XCTAssertGreaterThanOrEqual(devWords.hits, 28)
         XCTAssertGreaterThanOrEqual(heldWords.hits, 27)
         XCTAssertGreaterThanOrEqual(blindWords.hits, 35)

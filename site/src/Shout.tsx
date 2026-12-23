@@ -24,11 +24,36 @@ const readMuted = () => {
   }
 }
 const newContext = () => {
+  const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+  if (!Ctx) return null
   try {
-    return new AudioContext({ latencyHint: "interactive" })
+    return new Ctx({ latencyHint: "interactive" })
   } catch {
-    return null
+    try {
+      return new Ctx()
+    } catch {
+      return null
+    }
   }
+}
+
+// Safari on iOS leaves Web Audio muted under the hardware Silent Switch unless audioSession is
+// set to "playback", and keeps the context locked across async imports/fetches unless a node is
+// started synchronously inside the tap gesture.
+const unlockContext = (ctx: AudioContext | null) => {
+  if (!ctx) return undefined
+  try {
+    const session = (navigator as unknown as { audioSession?: { type: string } }).audioSession
+    if (session) session.type = "playback"
+  } catch {}
+  const resumed = ctx.resume()
+  try {
+    const prime = ctx.createBufferSource()
+    prime.buffer = ctx.createBuffer(1, 1, ctx.sampleRate)
+    prime.connect(ctx.destination)
+    prime.start(0)
+  } catch {}
+  return resumed
 }
 
 export function useShout(root: RefObject<HTMLElement | null>, canvas: RefObject<HTMLCanvasElement | null>, head: RefObject<HTMLElement | null>) {
@@ -96,7 +121,7 @@ export function useShout(root: RefObject<HTMLElement | null>, canvas: RefObject<
       if (phase === "starting" || phase === "started") return
       const quiet = readMuted()
       if (!quiet) context.current ??= newContext()
-      const resumed = context.current?.resume()
+      const resumed = quiet ? undefined : unlockContext(context.current)
       const keyRect = el?.getBoundingClientRect() ?? null
       setPhase("starting")
       if (live.current && !reduced.current) {
@@ -123,7 +148,7 @@ export function useShout(root: RefObject<HTMLElement | null>, canvas: RefObject<
     } catch {}
     if (!next) {
       context.current ??= newContext()
-      void context.current?.resume()
+      void unlockContext(context.current)
     }
     live.current?.setMuted(next, context.current)
   }, [muted])
@@ -138,9 +163,9 @@ export function OptionKey({
   onIntent,
   onPress,
 }: {
-  // The hero's key names the selected OS's shortcut: Option on the Mac, Alt
-  // on Windows, and Alt+Space on Linux, which binds no modifier alone.
-  os: "mac" | "windows" | "linux"
+  // The hero's key names the selected OS's shortcut: Option on the Mac (and
+  // Mobile), Alt on Windows, and Alt+Space on Linux, which binds no modifier alone.
+  os: "mac" | "windows" | "linux" | "mobile"
   phase: Phase
   onStart(el?: HTMLElement | null): void
   onIntent(): void
@@ -203,8 +228,8 @@ export function OptionKey({
       aria-hidden={gone || undefined}
       onPointerEnter={onIntent}
       onFocus={onIntent}
-      onPointerDown={() => {
-        onIntent()
+      onPointerDown={(e) => {
+        if (e.pointerType !== "touch") onIntent()
         setDown(true)
       }}
       onPointerUp={() => setDown(false)}
@@ -230,7 +255,7 @@ export function OptionKey({
       <span className="keycap__well" aria-hidden="true" />
       <span className="keycap__cap" aria-hidden="true">
         <span className="keycap__dish">
-          {os === "mac" && (
+          {(os === "mac" || os === "mobile") && (
             <svg viewBox="0 0 24 18" className="keycap__glyph">
               <path d="M2.5 3.5h5.2l6.2 11h7.6M14.2 3.5h7.3" />
             </svg>
