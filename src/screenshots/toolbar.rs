@@ -3,10 +3,10 @@
 //! starts what Record asks for.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune::OverlayHandle;
 
+use super::picker::ToolbarClose;
 use crate::app_settings::RecordKind;
 use crate::capture_host::{CaptureNeed, CaptureTarget};
 use crate::rune_ui::capture_capsule::toolbar::{
@@ -14,39 +14,44 @@ use crate::rune_ui::capture_capsule::toolbar::{
 };
 
 static OVERLAY: OnceLock<OverlayHandle<Toolbar>> = OnceLock::new();
-static OPEN: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn install<S: 'static>(app: &mut rune::App<S>) {
     let _ = OVERLAY.set(toolbar::install(app));
 }
 
-/// Whether the toolbar shows, so the session tap gives it Escape and Return.
+/// Whether the toolbar has passed permission, been populated, and shows on
+/// screen. False while permission or devices are still loading.
 pub(super) fn is_open() -> bool {
-    OPEN.load(Ordering::Acquire)
+    super::front().toolbar_shown()
 }
 
-/// Opens the toolbar, unless it's open or Screen Recording is missing (then
-/// Annotate's permission helper shows, and returns to the picker once it's
-/// granted). Safe from any thread; true when it opens.
+/// Opens the toolbar, unless a picker or toolbar is already open/loading or
+/// Screen Recording is missing (then Annotate's permission helper shows, and
+/// returns to the picker once it's granted). Safe from any thread; true when
+/// opening starts.
 pub(super) fn open() -> bool {
+    if !crate::app_settings::screen_recording_on() {
+        return false;
+    }
     let Some(overlay) = OVERLAY.get() else {
         return false;
     };
-    if OPEN.swap(true, Ordering::AcqRel) {
+    let Some(id) = super::front().begin_toolbar() else {
         return false;
-    }
+    };
     toolbar::forget_menu();
     // Off the tap's thread: the permission and the microphones take a moment.
     let spawned = std::thread::Builder::new()
         .name("hex-record-toolbar".into())
         .spawn(move || {
             if crate::capture_host::permission_state(CaptureNeed::ScreenRecording, true).is_some() {
-                OPEN.store(false, Ordering::Release);
-                tracing::info!("recording needs Screen Recording");
-                crate::capture_host::report_screenshot_permission(
-                    CaptureNeed::ScreenRecording,
-                    true,
-                );
+                if super::front().toolbar_permission_denied(id) {
+                    tracing::info!("recording needs Screen Recording");
+                    crate::capture_host::report_screenshot_permission(
+                        CaptureNeed::ScreenRecording,
+                        true,
+                    );
+                }
                 return;
             }
             let settings = crate::app_settings::screenshot_settings();
@@ -55,7 +60,7 @@ pub(super) fn open() -> bool {
             let (displays, under) = displays();
             let handle = overlay.clone();
             overlay.update(move |s, tx| {
-                if !is_open() {
+                if !super::front().toolbar_show(id) {
                     return;
                 }
                 let names = display_names();
@@ -96,29 +101,55 @@ pub(super) fn open() -> bool {
                         id,
                     )));
                 }
+                dock(true, on);
                 handle.show();
                 tx.animated();
+                super::toolbar_level::start(handle.clone(), metered);
             });
-            super::toolbar_level::start(overlay.clone(), metered);
         });
     if spawned.is_err() {
-        OPEN.store(false, Ordering::Release);
+        super::front().toolbar_permission_denied(id);
     }
     spawned.is_ok()
 }
 
-/// Closes the toolbar. Safe from any thread.
+/// Claims the toolbar's bar at the bottom of the display `on` names (the
+/// primary when none) in the overlay dock while it shows, so a dictation HUD
+/// at the bottom clears it; nothing once it closes.
+fn dock(shown: bool, on: Option<u32>) {
+    use crate::desktop::overlay_dock::{self, Align, Claim, Display, Edge, Surface};
+    let claim = shown.then(|| Claim {
+        display: on.map_or(Display::Primary, |id| Display::Id(id.to_string())),
+        display_width: None,
+        edge: Edge::Bottom,
+        align: Align::Center,
+        inset: 0.0,
+        margin: toolbar::MARGIN,
+        size: toolbar::SIZE,
+    });
+    overlay_dock::claim(Surface::AnnotateToolbar, claim);
+}
+
+/// Closes the toolbar (or cancels an in-flight open). Safe from any thread.
 pub(super) fn close() {
     super::toolbar_level::stop();
-    if OPEN.swap(false, Ordering::AcqRel)
+    let closed = super::front().close_toolbar();
+    if closed != ToolbarClose::NotOpen {
+        dock(false, None);
+    }
+    if closed == ToolbarClose::ClosedShown
         && let Some(overlay) = OVERLAY.get()
     {
         overlay.hide();
     }
 }
 
-/// Return: records what the toolbar shows. Safe from any thread.
+/// Return: records what the toolbar shows once it is actually shown. Safe from
+/// any thread.
 pub(super) fn record() {
+    if !is_open() {
+        return;
+    }
     if let Some(overlay) = OVERLAY.get() {
         overlay.update(|s, _| {
             if is_open() {
@@ -139,6 +170,7 @@ fn act(toolbar: &Toolbar, action: ToolbarAction) {
                 overlay.set_display(rune::DisplayTarget::Native(rune::NativeDisplayId::MacOS(
                     display.id,
                 )));
+                dock(true, Some(display.id));
             }
         }
         ToolbarAction::Microphone(name) => {
@@ -175,12 +207,32 @@ fn act(toolbar: &Toolbar, action: ToolbarAction) {
 /// Starts a recording of `kind`: the picker for an area or a window, or at
 /// once for the display at `at`.
 fn start(kind: RecordKind, at: Option<[f64; 2]>) {
+    if crate::rune_ui::capture_capsule::hud::enabled() {
+        match kind {
+            RecordKind::Area | RecordKind::Window => {
+                let _ = crate::screenshots::hud::open(
+                    crate::screenshots::hud::HudEntry::Toolbar,
+                    Some(kind),
+                );
+            }
+            RecordKind::Screen => {
+                let at = at
+                    .or_else(scrawl_capture::screens::pointer)
+                    .unwrap_or_default();
+                if !crate::screenshots::hud::start_direct(CaptureTarget::Display { at }) {
+                    tracing::warn!("could not start a recording HUD take");
+                    crate::feedback::play(crate::feedback::Tone::Error);
+                }
+            }
+        }
+        return;
+    }
     match kind {
         RecordKind::Area => {
-            super::open_as(true, false);
+            super::open_as_verified(true, false, true);
         }
         RecordKind::Window => {
-            super::open_as(true, true);
+            super::open_as_verified(true, true, true);
         }
         RecordKind::Screen => {
             let at = at
@@ -198,7 +250,7 @@ fn start(kind: RecordKind, at: Option<[f64; 2]>) {
 }
 
 /// The input devices a recording can open, less Hex Microphone.
-fn microphones() -> Vec<String> {
+pub(super) fn microphones() -> Vec<String> {
     match crate::audio::input_devices() {
         Ok(devices) => devices
             .names

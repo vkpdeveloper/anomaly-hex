@@ -125,7 +125,7 @@ final class KeyboardBridgeTests: XCTestCase {
             )
         }
 
-        // A warm session's dictation failed just now: the keyboard says so and dictates itself.
+        // A warm session's dictation failed just now: the keyboard says so and retries through Hex.
         let model = KeyboardViewModel()
         show(
             KeyboardSnapshot(state: .failed, heartbeat: t0 + 1, expiresAt: t0 + 900, message: busy, messageAt: t0),
@@ -135,7 +135,8 @@ final class KeyboardBridgeTests: XCTestCase {
         XCTAssertEqual(model.stagePhase, .failed)
         XCTAssertEqual(model.statusMessage, busy)
         XCTAssertTrue(model.isWarmAvailable)
-        XCTAssertFalse(model.dictatesThroughHex, "the Hex key dictates in the keyboard, as Dictate does")
+        XCTAssertEqual(model.route, .warm)
+        XCTAssertTrue(model.dictatesThroughHex, "a live warm session retries through Hex")
 
         // Seconds later, with the session still up, it's over and the Hex key uses the session.
         let later = KeyboardSnapshot(state: .failed, heartbeat: t0 + 9, expiresAt: t0 + 900, message: busy, messageAt: t0)
@@ -164,16 +165,17 @@ final class KeyboardBridgeTests: XCTestCase {
         XCTAssertNil(noted.statusMessage)
         XCTAssertTrue(noted.dictatesThroughHex)
 
-        // The keyboard's own failure keeps its snapshot live for its 6 s, which is no session:
-        // the full keyboard's Hex key tries again in the keyboard instead of sending to no one.
+        // The keyboard's own failure snapshot has no warm session (heartbeat/expiresAt 0):
+        // both keyboards show the message and retry in the keyboard instead of sending to Hex.
         let own = KeyboardViewModel()
-        show(
-            KeyboardSnapshot(state: .failed, heartbeat: t0 + 1, expiresAt: t0 + 6, message: busy, messageAt: t0 + 1),
-            at: t0 + 1,
-            on: own
-        )
+        own.onLocalDictateTap = {}
+        let localFailed = KeyboardLocalCapturePhase.failed(message: busy, until: t0 + 6)
+            .snapshot(now: t0 + 1, loudnessDB: -62)!
+        show(localFailed, at: t0 + 1, on: own)
         XCTAssertEqual(own.stagePhase, .failed)
-        XCTAssertTrue(own.isWarmAvailable)
+        XCTAssertEqual(own.failureMessage, busy)
+        XCTAssertFalse(own.isWarmAvailable)
+        XCTAssertEqual(own.route, .inKeyboard)
         XCTAssertFalse(own.dictatesThroughHex)
 
         let encoded = KeyboardSnapshot(state: .failed, heartbeat: t0, expiresAt: 0, message: busy, messageAt: t0)
@@ -216,6 +218,106 @@ final class KeyboardBridgeTests: XCTestCase {
         XCTAssertTrue(KeyboardJobWatchdog.isStalled(.recording, lastProgress: 100, now: 107), "no audio for 7 s")
         XCTAssertFalse(KeyboardJobWatchdog.isStalled(.transcribing, lastProgress: 100, now: 160), "a long dictation")
         XCTAssertTrue(KeyboardJobWatchdog.isStalled(.transcribing, lastProgress: 100, now: 230))
+    }
+
+    /// The screen locked mid-dictation: the keyboard stops and keeps what was said, and leaves
+    /// the recording for the next keyboard in case iOS ends this one (it freezes a keyboard
+    /// seconds after the lock) before it has transcribed it. The text, once held, says for a
+    /// few seconds beside Paste dictation where it stopped and why.
+    func testARecordingTheKeyboardClosedDuringWaitsForTheNextKeyboard() throws {
+        let suiteName = "hex.tests.interruptedRecording.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let field = UUID()
+        let record = KeyboardInterruptedRecording(
+            jobID: "a", fileName: "keyboard-\(UUID().uuidString).wav", document: field, seconds: 44.6, cutShort: true, at: 1_000
+        )
+        try Data([1, 2, 3]).write(to: record.url)
+
+        XCTAssertNil(KeyboardInterruptedRecording.load(defaults: defaults))
+        record.save(defaults: defaults)
+        XCTAssertEqual(KeyboardInterruptedRecording.load(defaults: defaults), record, "a new keyboard process finds it")
+        XCTAssertFalse(record.isExpired(at: 1_000 + 60 * 60), "an hour's drive later")
+        XCTAssertTrue(record.isExpired(at: 1_000 + KeyboardInterruptedRecording.keptFor + 1))
+        KeyboardInterruptedRecording.clear(jobID: "b", defaults: defaults)
+        XCTAssertEqual(KeyboardInterruptedRecording.load(defaults: defaults), record, "another job's text leaves it")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: record.url.path))
+        KeyboardInterruptedRecording.clear(jobID: "a", defaults: defaults)
+        XCTAssertNil(KeyboardInterruptedRecording.load(defaults: defaults))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: record.url.path), "its recording goes with it")
+
+        XCTAssertEqual(KeyboardInterruptedRecording.note(stoppedAfter: 44.6).title, "Stopped at 0:44")
+        XCTAssertEqual(KeyboardInterruptedRecording.note(stoppedAfter: 79.5).title, "Stopped at 1:19")
+
+        let bridge = KeyboardBridge(defaults: defaults)
+        bridge.heldDictation = KeyboardHeldDictation(
+            id: "held", text: "Meet at ten.", heard: nil, document: field, finishedAt: 1_000, stoppedAfter: 44.6
+        )
+        XCTAssertEqual(bridge.heldDictation?.stoppedAfter, 44.6)
+        defaults.set(Data(#"{"id":"old","text":"Hi.","finishedAt":1000}"#.utf8), forKey: "keyboard.heldDictation")
+        XCTAssertEqual(bridge.heldDictation?.id, "old", "held by an earlier build")
+        XCTAssertNil(bridge.heldDictation?.stoppedAfter)
+
+        let model = KeyboardViewModel()
+        model.configureFixture(snapshot: .offline, now: 1_000)
+        model.offeredDictation = "Meet at ten."
+        model.showStoppedNote(44.6)
+        XCTAssertEqual(model.stoppedNote?.detail, "The screen locked or you left the app")
+        XCTAssertEqual(model.statusSlot, .message("Stopped at 0:44. The screen locked or you left the app", isFailure: false))
+        model.offeredDictation = nil
+        XCTAssertNil(model.stoppedNote, "pasted: the note goes with it")
+        model.offeredDictation = "Meet at ten."
+        model.showStoppedNote(nil)
+        XCTAssertEqual(model.statusSlot, .none, "a dictation that wasn't cut short says nothing")
+    }
+
+    /// A notification takes the audio session for a second or two: the page says its capture is
+    /// interrupted, that wait isn't counted as quiet, and once the page says it's back the same
+    /// dictation carries on, its quiet counted from then. Interrupted longer than
+    /// `captureInterruption` (a call, an alarm), it finishes with what was said.
+    func testAnInterruptedCaptureWaitsForItsPageAndTheSameDictationCarriesOn() {
+        func page(_ context: String, muted: Bool = false, ended: Bool = false) -> KeyboardCapturePageState {
+            KeyboardCapturePageState(cause: "test", context: context, muted: muted, ended: ended, at: 0)
+        }
+        XCTAssertFalse(page("running").isInterrupted)
+        XCTAssertTrue(page("interrupted").isInterrupted)
+        XCTAssertTrue(page("suspended").isInterrupted)
+        XCTAssertTrue(page("running", muted: true).isInterrupted, "a muted track sends only silence")
+        XCTAssertTrue(page("running", ended: true).isInterrupted)
+
+        // Audio until 103, a notification from 103.2 to 108 with no audio at all, then audio
+        // again: polled 30 times a second, the watchdog never ends it.
+        var watch = KeyboardCaptureWatch(startedAt: 100)
+        var stalledAt: [TimeInterval] = []
+        for tick in 0...(30 * 20) {
+            let now = 100 + Double(tick) / 30
+            if now < 103 || now >= 108.5 { watch.heardAudio(at: now) }
+            if abs(now - 103.2) < 0.5 / 30 { XCTAssertEqual(watch.page(page("interrupted", muted: true), at: now), .interrupted) }
+            if abs(now - 108) < 0.5 / 30 {
+                guard case .resumed(let after) = watch.page(page("running"), at: now) else { return XCTFail("not resumed") }
+                XCTAssertEqual(after, 4.8, accuracy: 0.01)
+            }
+            if watch.isStalled(now: now) { stalledAt.append(now) }
+        }
+        XCTAssertEqual(stalledAt, [], "5 s without audio, but interrupted for all of it")
+        XCTAssertEqual(watch.interruptedSince, nil)
+
+        // Back at 108, the page sends nothing more: quiet counts from 108, not from 103.
+        var quiet = KeyboardCaptureWatch(startedAt: 100)
+        quiet.heardAudio(at: 103)
+        _ = quiet.page(page("suspended"), at: 103.5)
+        _ = quiet.page(page("running"), at: 108)
+        XCTAssertFalse(quiet.isStalled(now: 113.9))
+        XCTAssertTrue(quiet.isStalled(now: 114.1), "6 s after it came back")
+
+        // Muted, the page still sends silence: the interruption's limit ends it all the same.
+        var call = KeyboardCaptureWatch(startedAt: 100)
+        XCTAssertEqual(call.page(page("running", muted: true), at: 101), .interrupted)
+        XCTAssertNil(call.page(page("interrupted", muted: true), at: 102), "still the same interruption")
+        call.heardAudio(at: 115)
+        XCTAssertFalse(call.isStalled(now: 101 + KeyboardJobWatchdog.captureInterruption - 0.1))
+        XCTAssertTrue(call.isStalled(now: 101 + KeyboardJobWatchdog.captureInterruption + 0.1), "finishes with what was said")
+        XCTAssertTrue(KeyboardJobWatchdog.captureInterruption > KeyboardJobWatchdog.captureSilence)
     }
 
     /// Hex's text that came after its time to go in by itself (Done in Hex, then back late)
@@ -302,6 +404,25 @@ final class KeyboardBridgeTests: XCTestCase {
         let decoded = try JSONDecoder().decode(KeyboardSnapshot.self, from: Data(old.utf8))
         XCTAssertNil(decoded.translationFailure)
         XCTAssertEqual(decoded.transcript, "hi")
+    }
+
+    func testPasteSettingsLaunchOpensAPageWithoutAHandoff() {
+        let request = KeyboardLaunchRequest.pasteSettings
+        XCTAssertEqual(request.url.absoluteString, "hex-dictation://keyboard/paste-settings")
+        XCTAssertEqual(KeyboardLaunchRequest(url: request.url), request)
+        XCTAssertTrue(request.opensPage)
+        XCTAssertNil(request.requestedAt)
+        XCTAssertFalse(request.isHandoffExpired(at: 1_000_000))
+    }
+
+    /// The Hex key menu's Open Hex: Hex at Home, no session started.
+    func testHomeLaunchOpensHexAtHomeWithoutAHandoff() {
+        let request = KeyboardLaunchRequest.home
+        XCTAssertEqual(request.url.absoluteString, "hex-dictation://keyboard/home")
+        XCTAssertEqual(KeyboardLaunchRequest(url: request.url), request)
+        XCTAssertTrue(request.opensPage)
+        XCTAssertNil(request.requestedAt)
+        XCTAssertFalse(request.isHandoffExpired(at: 1_000_000))
     }
 
     func testTranslationSettingsLaunchOpensAPageWithoutAHandoff() {
@@ -443,6 +564,21 @@ final class KeyboardBridgeTests: XCTestCase {
         XCTAssertTrue(KeyboardBridge(defaults: defaults).isKeyboardShown(now: now))
         bridge.recordKeyboardHidden(at: now)
         XCTAssertFalse(KeyboardBridge(defaults: defaults).isKeyboardShown(now: now))
+    }
+
+    /// "Hex is ready" showed a Try again with nothing to retry (1.0.5 quality review).
+    func testOnboardingsLastPageOffersTryAgainOnlyWithSomethingLeft() {
+        func left(model: Bool = true, mic: Bool = true, keyboard: Bool? = true, fullAccess: Bool = true) -> OnboardingLeft {
+            OnboardingLeft.resolve(modelReady: model, microphoneGranted: mic, keyboardAdded: keyboard, fullAccessOn: fullAccess)
+        }
+        XCTAssertEqual(left(), .nothing)
+        XCTAssertFalse(left().offersTryAgain, "Hex is ready: nothing to try again")
+        XCTAssertEqual(left(model: false, mic: false), .model)
+        XCTAssertFalse(left(model: false).offersTryAgain, "the model's card has its own Try again")
+        XCTAssertTrue(left(mic: false).offersTryAgain)
+        XCTAssertTrue(left(keyboard: false).offersTryAgain)
+        XCTAssertTrue(left(keyboard: nil, fullAccess: false).offersTryAgain, "use the keyboard once in the practice")
+        XCTAssertEqual(left(keyboard: nil), .nothing, "a keyboard not known to be missing isn't left")
     }
 
     func testOnboardingPracticeCountsADictationOrAFewTypedWords() {
@@ -770,6 +906,414 @@ final class KeyboardBridgeTests: XCTestCase {
             message: nil
         )
     }
+
+    /// Keep mic warm defaults to Off where the keyboard dictates by itself, else to 15 minutes:
+    /// before iOS 26, and while the keyboard hands its dictations to Hex. A choice stays.
+    func testKeepMicWarmDefaultFollowsWhetherTheKeyboardDictatesItself() {
+        let suiteName = "hex.tests.warmDefault.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let bridge = KeyboardBridge(defaults: defaults)
+        let record = KeyboardSelfDictation(defaults: defaults)
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+
+        XCTAssertEqual(bridge.defaultWarmDuration(osMajorVersion: 26, now: now), .off)
+        XCTAssertEqual(bridge.defaultWarmDuration(osMajorVersion: 27, now: now), .off)
+        for version in [18, 25] {
+            XCTAssertEqual(bridge.defaultWarmDuration(osMajorVersion: version, now: now), .fifteenMinutes, "iOS \(version)")
+        }
+
+        record.recordHandedToHex(.memory, at: now.addingTimeInterval(-3_600))
+        XCTAssertEqual(record.handedToHex?.reason, .memory)
+        XCTAssertEqual(bridge.defaultWarmDuration(osMajorVersion: 26, now: now), .fifteenMinutes, "short of memory an hour ago")
+        XCTAssertEqual(
+            bridge.defaultWarmDuration(osMajorVersion: 26, now: now.addingTimeInterval(KeyboardSelfDictation.recentWindow)),
+            .off,
+            "a week on"
+        )
+        record.clearHandedToHex()
+        XCTAssertNil(record.handedToHex)
+        record.recordOpenedHex(at: now)
+        XCTAssertEqual(record.handedToHex?.reason, .openedHex)
+        XCTAssertEqual(bridge.defaultWarmDuration(osMajorVersion: 26, now: now), .fifteenMinutes, "Hex was opened for a dictation")
+        record.recordHandedToHex(.memory, at: now)
+        record.recordOpenedHex(at: now.addingTimeInterval(60))
+        XCTAssertEqual(record.handedToHex?.reason, .memory, "Hex keeps the keyboard's reason")
+        record.clearHandedToHex()
+        XCTAssertEqual(bridge.defaultWarmDuration(osMajorVersion: 26, now: now), .off, "the keyboard dictated by itself again")
+
+        let languages = LanguageSettings(defaults: defaults)
+        languages.markKeyboardNeedsHex(at: now)
+        XCTAssertEqual(bridge.defaultWarmDuration(osMajorVersion: 26, now: now), .fifteenMinutes, "no speech model in the keyboard")
+        languages.clearKeyboardNeedsHex()
+
+        // The multilingual model never takes dictation away from the keyboard: it dictates
+        // that model's languages itself, with Apple's speech recognition until it has the model.
+        languages.chooseDictationLanguage("nl-NL")
+        let multilingual = MultilingualParakeetSettings(defaults: defaults)
+        multilingual.isEnabled = true
+        let keyboardParakeet = KeyboardParakeetSettings(defaults: defaults)
+        XCTAssertTrue(keyboardParakeet.isEnabled, "Speech model in keyboard is on by default")
+        XCTAssertEqual(bridge.defaultWarmDuration(osMajorVersion: 26, now: now), .off, "only Hex has the multilingual model loaded")
+        keyboardParakeet.setKeyboardState(.preparing, multilingual: true)
+        XCTAssertEqual(bridge.defaultWarmDuration(osMajorVersion: 26, now: now), .off, "the keyboard is still loading it")
+        keyboardParakeet.setKeyboardState(.ready, multilingual: true)
+        XCTAssertEqual(bridge.defaultWarmDuration(osMajorVersion: 26, now: now), .off, "the keyboard has it loaded")
+        keyboardParakeet.isEnabled = false
+        XCTAssertEqual(bridge.defaultWarmDuration(osMajorVersion: 26, now: now), .off, "Speech model in keyboard off")
+        multilingual.isEnabled = false
+
+        bridge.warmDuration = .oneHour
+        XCTAssertEqual(bridge.warmDuration, .oneHour)
+        bridge.warmDuration = .off
+        record.recordHandedToHex(.memory)
+        XCTAssertEqual(bridge.warmDuration, .off, "Off chosen stays Off")
+    }
+
+    /// An install from before the default followed the keyboard: a stored 15 minutes (tapping
+    /// the default to warm the mic stored it) reads as not chosen, once, on iOS 26 where the
+    /// keyboard dictates by itself. 5 minutes, 1 hour and Off stay.
+    func testAStoredFifteenMinutesIsReviewedOnceWhereTheKeyboardDictatesItself() {
+        let suiteName = "hex.tests.warmReview.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let bridge = KeyboardBridge(defaults: defaults)
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+
+        bridge.warmDuration = .fifteenMinutes
+        bridge.reviewWarmDurationForKeyboardDictation(osMajorVersion: 25, now: now)
+        XCTAssertEqual(bridge.warmDuration, .fifteenMinutes, "iOS 25 needs it, and isn't reviewed")
+        bridge.reviewWarmDurationForKeyboardDictation(osMajorVersion: 26, now: now)
+        XCTAssertNil(defaults.string(forKey: "settings.warmDuration"))
+        XCTAssertEqual(bridge.defaultWarmDuration(osMajorVersion: 26, now: now), .off)
+
+        bridge.warmDuration = .fifteenMinutes
+        bridge.reviewWarmDurationForKeyboardDictation(osMajorVersion: 26, now: now)
+        XCTAssertEqual(bridge.warmDuration, .fifteenMinutes, "once: a 15 minutes picked since stays")
+
+        for kept in [WarmSessionDuration.off, .fiveMinutes, .oneHour] {
+            let suite = "hex.tests.warmReview.\(UUID().uuidString)"
+            let other = UserDefaults(suiteName: suite)!
+            defer { other.removePersistentDomain(forName: suite) }
+            let otherBridge = KeyboardBridge(defaults: other)
+            otherBridge.warmDuration = kept
+            otherBridge.reviewWarmDurationForKeyboardDictation(osMajorVersion: 26, now: now)
+            XCTAssertEqual(otherBridge.warmDuration, kept)
+        }
+
+        let suite = "hex.tests.warmReview.\(UUID().uuidString)"
+        let short = UserDefaults(suiteName: suite)!
+        defer { short.removePersistentDomain(forName: suite) }
+        let shortBridge = KeyboardBridge(defaults: short)
+        shortBridge.warmDuration = .fifteenMinutes
+        KeyboardSelfDictation(defaults: short).recordHandedToHex(.memory, at: now)
+        shortBridge.reviewWarmDurationForKeyboardDictation(osMajorVersion: 26, now: now)
+        XCTAssertEqual(shortBridge.warmDuration, .fifteenMinutes, "the keyboard needs Hex here")
+    }
+
+    /// The keyboard's New speech model notice: only where the keyboard would dictate with Hex's
+    /// model and it isn't downloaded, at most once a day and three times, never after Open Hex.
+    func testTheNewSpeechModelNoticeShowsOnlyWhereItHelpsAndNotOften() throws {
+        let suite = "anomaly.hex.tests.model-notice"
+        for name in [suite, suite + ".unmeasured", suite + ".small", suite + ".opened"] {
+            UserDefaults(suiteName: name)?.removePersistentDomain(forName: name)
+        }
+        let settings = KeyboardParakeetSettings(defaults: UserDefaults(suiteName: suite))
+        settings.recordKeyboardLimit(177 * KeyboardParakeetBudget.megabyte)
+        func awaits(_ settings: KeyboardParakeetSettings, english: Bool = true, other: Bool = false, downloaded: Bool = false) -> Bool {
+            KeyboardParakeetPlan.resolve(
+                isEnabled: settings.isEnabled,
+                fitsDevice: true,
+                twoLanguageEnabled: other,
+                multilingualLanguage: nil,
+                wantedLanguage: english ? "en-US" : "fr-FR",
+                keyboardLimit: settings.keyboardLimit,
+                v2Downloaded: downloaded,
+                ultraDownloaded: false
+            ).awaitsV2Download
+        }
+        XCTAssertTrue(awaits(settings), "English, the switch on, an iPhone and a keyboard with the memory, not downloaded")
+        XCTAssertFalse(awaits(settings, downloaded: true), "downloaded")
+        XCTAssertFalse(awaits(settings, english: false), "not English")
+        XCTAssertFalse(awaits(settings, other: true), "Two-language dictation or the multilingual model")
+        let small = KeyboardParakeetSettings(defaults: UserDefaults(suiteName: suite + ".small"))
+        small.recordKeyboardLimit(100 * KeyboardParakeetBudget.megabyte)
+        XCTAssertFalse(awaits(small), "a phone whose keyboard can't use it")
+        XCTAssertFalse(awaits(KeyboardParakeetSettings(defaults: UserDefaults(suiteName: suite + ".unmeasured"))), "a keyboard not measured yet")
+        settings.isEnabled = false
+        XCTAssertFalse(awaits(settings), "switched off")
+
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let day = Date(timeIntervalSince1970: 1_795_000_000)
+        let notice = KeyboardParakeetNotice(defaults: UserDefaults(suiteName: suite))
+        XCTAssertTrue(notice.mayShow(now: day, calendar: utc))
+        notice.recordShown(now: day, calendar: utc)
+        XCTAssertFalse(notice.mayShow(now: day.addingTimeInterval(3_600), calendar: utc), "the same day twice")
+        XCTAssertTrue(notice.mayShow(now: day.addingTimeInterval(86_400), calendar: utc))
+        notice.recordShown(now: day.addingTimeInterval(86_400), calendar: utc)
+        notice.recordShown(now: day.addingTimeInterval(3 * 86_400), calendar: utc)
+        XCTAssertFalse(notice.mayShow(now: day.addingTimeInterval(9 * 86_400), calendar: utc), "three showings in all")
+        let opened = KeyboardParakeetNotice(defaults: UserDefaults(suiteName: suite + ".opened"))
+        opened.recordOpened()
+        XCTAssertFalse(opened.mayShow(now: day, calendar: utc), "never again once Hex was opened from it")
+    }
+
+    /// The notice opens Hex, starting nothing, and never shows in a password or one-time-code
+    /// field.
+    @MainActor
+    func testTheModelNoticeOpensHexAndNeverShowsInAPasswordField() throws {
+        let group = try XCTUnwrap(UserDefaults(suiteName: KeyboardBridge.appGroup))
+        let keys = [KeyboardParakeetNotice.shownKey, KeyboardParakeetNotice.dayKey, KeyboardParakeetNotice.openedKey, KeyboardParakeetNotice.dismissedKey]
+        keys.forEach { group.removeObject(forKey: $0) }
+        defer { keys.forEach { group.removeObject(forKey: $0) } }
+        let model = KeyboardViewModel()
+        model.configureFixture(snapshot: .offline, now: 10_000)
+        var opened: [URL] = []
+        model.onOpenURL = { opened.append($0) }
+        func keyboard(_ target: FixtureTextTarget) -> FullKeyboardView {
+            let view = FullKeyboardView(model: model, target: target)
+            view.frame = CGRect(x: 0, y: 0, width: 402, height: 262)
+            view.layoutIfNeeded()
+            view.offerModelNotice(awaitsDownload: true)
+            return view
+        }
+        let password = FixtureTextTarget(text: "")
+        password.isSecureTextEntry = true
+        XCTAssertNil(keyboard(password).modelNotice)
+        let code = FixtureTextTarget(text: "")
+        code.textContentType = .oneTimeCode
+        XCTAssertNil(keyboard(code).modelNotice)
+        XCTAssertEqual(group.integer(forKey: KeyboardParakeetNotice.shownKey), 0, "not counted where it didn't show")
+
+        let view = keyboard(FixtureTextTarget(text: ""))
+        XCTAssertEqual(view.modelNotice, KeyboardStripNotice(title: "New speech model", detail: "Downloads in Hex on Wi-Fi", button: "Open Hex", dismissible: true))
+        view.stripView.onOpenNotice?()
+        XCTAssertEqual(opened, [KeyboardParakeetNotice.opensHex])
+        XCTAssertNil(KeyboardLaunchRequest(url: KeyboardParakeetNotice.opensHex), "Hex opens as it is: no page, no session")
+        XCTAssertNil(view.modelNotice, "gone once tapped")
+        XCTAssertFalse(KeyboardParakeetNotice().mayShow(now: Date().addingTimeInterval(7 * 86_400)), "and never again")
+    }
+
+    /// Ryan: "make sure that ... the notice bar is able to be turned off." Its ✕ puts it away at
+    /// once and for good on this iPhone, whatever the counts; it opens nothing and isn't Open Hex.
+    @MainActor
+    func testTheModelNoticesDismissPutsItAwayForGood() throws {
+        let group = try XCTUnwrap(UserDefaults(suiteName: KeyboardBridge.appGroup))
+        let keys = [KeyboardParakeetNotice.shownKey, KeyboardParakeetNotice.dayKey, KeyboardParakeetNotice.openedKey, KeyboardParakeetNotice.dismissedKey]
+        keys.forEach { group.removeObject(forKey: $0) }
+        defer { keys.forEach { group.removeObject(forKey: $0) } }
+        let model = KeyboardViewModel()
+        model.configureFixture(snapshot: .offline, now: 10_000)
+        var opened: [URL] = []
+        model.onOpenURL = { opened.append($0) }
+        let view = FullKeyboardView(model: model, target: FixtureTextTarget(text: ""))
+        view.frame = CGRect(x: 0, y: 0, width: 402, height: 262)
+        view.layoutIfNeeded()
+        view.offerModelNotice(awaitsDownload: true)
+        XCTAssertEqual(view.modelNotice?.dismissible, true)
+        view.layoutIfNeeded()
+        let dismiss = try XCTUnwrap(dismissControl(in: view.stripView), "the notice's ✕")
+        XCTAssertGreaterThanOrEqual(dismiss.bounds.width, 34)
+        XCTAssertGreaterThanOrEqual(dismiss.bounds.height, 28, "a real touch target")
+        let open = try XCTUnwrap(control(in: view.stripView, titled: "Open Hex"))
+        XCTAssertFalse(dismiss.convert(dismiss.bounds, to: view).intersects(open.convert(open.bounds, to: view)), "a miss on ✕ never hits Open Hex")
+        dismiss.sendActions(for: .touchUpInside)
+        XCTAssertNil(view.modelNotice, "gone at once")
+        XCTAssertEqual(opened, [], "opens nothing")
+        XCTAssertFalse(group.bool(forKey: KeyboardParakeetNotice.openedKey), "not Open Hex")
+        XCTAssertEqual(group.integer(forKey: KeyboardParakeetNotice.shownKey), 1, "under three showings")
+        let notice = KeyboardParakeetNotice()
+        XCTAssertFalse(notice.mayShow(now: Date().addingTimeInterval(86_400)), "not the next day")
+        XCTAssertFalse(notice.mayShow(now: Date().addingTimeInterval(30 * 86_400)), "nor ever")
+        view.offerModelNotice(awaitsDownload: true)
+        XCTAssertNil(view.modelNotice, "nor when the keyboard appears again")
+        let again = FullKeyboardView(model: model, target: FixtureTextTarget(text: ""))
+        again.offerModelNotice(now: Date().addingTimeInterval(2 * 86_400), awaitsDownload: true)
+        XCTAssertNil(again.modelNotice, "nor in a new keyboard on a new day")
+    }
+
+    private func dismissControl(in view: UIView) -> UIButton? {
+        for sub in view.subviews {
+            if let button = sub as? UIButton, !button.isHidden, button.accessibilityLabel == "Dismiss" { return button }
+            if let found = dismissControl(in: sub) { return found }
+        }
+        return nil
+    }
+
+    func testLocalCapturePhaseProjectsSnapshotsAndCaptureOwnership() {
+        let t0 = 50_000.0
+
+        // Idle and armed stay unseen (nil snapshot); only non-failed armed captures match jobID.
+        let idle: KeyboardLocalCapturePhase = .idle
+        XCTAssertFalse(idle.isActive)
+        XCTAssertFalse(idle.isCapturing("job-1"))
+        XCTAssertEqual(idle.visibleStage, .idle)
+        XCTAssertNil(idle.snapshot(now: t0, loudnessDB: -62))
+
+        let armed: KeyboardLocalCapturePhase = .armed(jobID: "job-1")
+        XCTAssertTrue(armed.isActive)
+        XCTAssertTrue(armed.isCapturing("job-1"))
+        XCTAssertFalse(armed.isCapturing("other"))
+        XCTAssertEqual(armed.visibleStage, .idle)
+        XCTAssertNil(armed.snapshot(now: t0 + 0.05, loudnessDB: -30), "armed stays unseen")
+
+        let armedFailed: KeyboardLocalCapturePhase = .armed(jobID: "job-1", failed: true)
+        XCTAssertTrue(armedFailed.isActive)
+        XCTAssertFalse(armedFailed.isCapturing("job-1"), "failed armed capture accepts no further events")
+        XCTAssertEqual(armedFailed.visibleStage, .idle)
+        XCTAssertNil(armedFailed.snapshot(now: t0 + 0.10, loudnessDB: -62))
+
+        // While starting, the snapshot is .starting with no recording clock yet.
+        let starting: KeyboardLocalCapturePhase = .starting(jobID: "job-1")
+        XCTAssertTrue(starting.isActive)
+        XCTAssertTrue(starting.isCapturing("job-1"))
+        XCTAssertFalse(starting.isCapturing("other"))
+        XCTAssertEqual(starting.visibleStage, .starting)
+        let startingSnap = starting.snapshot(now: t0 + 0.15, loudnessDB: -25)
+        XCTAssertEqual(startingSnap?.state, .starting)
+        XCTAssertEqual(startingSnap?.jobID, "job-1")
+        XCTAssertNil(startingSnap?.recordingStartedAt)
+
+        // Recording projects startedAt and loudnessDB so the elapsed clock starts at first audio.
+        let recording: KeyboardLocalCapturePhase = .recording(jobID: "job-1", startedAt: t0 + 0.25)
+        XCTAssertTrue(recording.isActive)
+        XCTAssertTrue(recording.isCapturing("job-1"))
+        XCTAssertEqual(recording.visibleStage, .recording)
+        let recSnap = recording.snapshot(now: t0 + 1.25, loudnessDB: -28)
+        XCTAssertEqual(recSnap?.state, .recording)
+        XCTAssertEqual(recSnap?.recordingStartedAt, t0 + 0.25)
+        XCTAssertEqual(recSnap?.loudnessDB, -28)
+        XCTAssertEqual(recSnap?.recordingElapsed(at: t0 + 1.25) ?? -1, 1.0, accuracy: 0.001)
+
+        // Transcribing is active but no longer capturing.
+        let transcribing: KeyboardLocalCapturePhase = .transcribing(jobID: "job-1")
+        XCTAssertTrue(transcribing.isActive)
+        XCTAssertFalse(transcribing.isCapturing("job-1"))
+        XCTAssertEqual(transcribing.visibleStage, .transcribing)
+        XCTAssertEqual(transcribing.snapshot(now: t0 + 1.5, loudnessDB: -62)?.state, .transcribing)
+
+        // Finished projects the KeyboardResult payload; failed expires once until <= now.
+        let result = KeyboardResult(id: "res-1", transcript: "Ship it.", heard: "ship it")
+        let finished: KeyboardLocalCapturePhase = .finished(jobID: "job-1", result: result)
+        XCTAssertFalse(finished.isActive)
+        XCTAssertEqual(finished.visibleStage, .finished)
+        let finSnap = finished.snapshot(now: t0 + 2.0, loudnessDB: -62)
+        XCTAssertEqual(finSnap?.state, .ready)
+        XCTAssertEqual(finSnap?.resultID, "res-1")
+        XCTAssertEqual(finSnap?.transcript, "Ship it.")
+        XCTAssertEqual(finSnap?.heard, "ship it")
+
+        let failed: KeyboardLocalCapturePhase = .failed(message: "Mic busy", until: t0 + 8.0)
+        XCTAssertFalse(failed.isActive)
+        XCTAssertEqual(failed.visibleStage, .failed)
+        let failSnap = failed.snapshot(now: t0 + 7.9, loudnessDB: -62)
+        XCTAssertEqual(failSnap?.state, .failed)
+        XCTAssertEqual(failSnap?.heartbeat, 0)
+        XCTAssertEqual(failSnap?.expiresAt, 0)
+        XCTAssertEqual(failSnap?.message, "Mic busy")
+        XCTAssertNil(failed.snapshot(now: t0 + 8.0, loudnessDB: -62))
+    }
+
+    func testKeyboardViewModelShowsStartingUntilAudioFlowsAndHandlesEarlyCancelAndFailure() {
+        let t0 = 70_000.0
+        let model = KeyboardViewModel()
+        func show(_ snap: KeyboardSnapshot, at now: TimeInterval) {
+            model.applyBridgeState(
+                hasFullAccess: true,
+                snapshot: snap,
+                isModelInstalled: true,
+                style: .polished,
+                now: now,
+                animated: false
+            )
+        }
+
+        // Starting snapshot keeps UI in .starting with no running clock and quiet scope.
+        let starting = KeyboardSnapshot(state: .starting, heartbeat: t0, expiresAt: t0 + 60, jobID: "j1")
+        show(starting, at: t0)
+        XCTAssertEqual(model.stagePhase, .starting)
+        XCTAssertEqual(model.dotScopePhase, .starting)
+        XCTAssertEqual(model.liveLoudnessDB, -62.0)
+        XCTAssertEqual(model.clock.recordingText, "0:00")
+
+        // First audio arrives -> .recording, and clock advances from first audio.
+        let recording = KeyboardSnapshot(
+            state: .recording,
+            heartbeat: t0 + 2.25,
+            expiresAt: t0 + 60,
+            recordingStartedAt: t0 + 0.25,
+            loudnessDB: -26,
+            jobID: "j1"
+        )
+        show(recording, at: t0 + 2.25)
+        XCTAssertEqual(model.stagePhase, .recording)
+        XCTAssertEqual(model.dotScopePhase, .recording)
+        XCTAssertEqual(model.liveLoudnessDB, -26)
+        XCTAssertEqual(model.clock.recordingText, "0:02")
+
+        // Early cancel while starting returns cleanly to idle.
+        let startingAgain = KeyboardSnapshot(state: .starting, heartbeat: t0 + 10, expiresAt: t0 + 70, jobID: "j2")
+        show(startingAgain, at: t0 + 10)
+        XCTAssertEqual(model.stagePhase, .starting)
+        model.setPendingCommand(
+            KeyboardViewModel.PendingCommand(kind: .cancel, jobID: "j2", sentAt: t0 + 10.05),
+            now: t0 + 10.05,
+            animated: false
+        )
+        XCTAssertEqual(model.stagePhase, .idle)
+        show(.offline, at: t0 + 10.1)
+        XCTAssertEqual(model.stagePhase, .idle)
+        XCTAssertNil(model.pendingCommand)
+
+        // Early stop while starting also returns cleanly to idle (never transcribing).
+        let startingThird = KeyboardSnapshot(state: .starting, heartbeat: t0 + 20, expiresAt: t0 + 80, jobID: "j3")
+        show(startingThird, at: t0 + 20)
+        model.setPendingCommand(
+            KeyboardViewModel.PendingCommand(kind: .stop, jobID: "j3", sentAt: t0 + 20.05),
+            now: t0 + 20.05,
+            animated: false
+        )
+        XCTAssertEqual(model.stagePhase, .idle)
+
+        // Startup failure shows failure briefly and returns cleanly to idle once expired.
+        let failed = KeyboardSnapshot(
+            state: .failed,
+            heartbeat: t0 + 30,
+            expiresAt: t0 + 36,
+            message: UserFacingError.Context.microphone.fallback,
+            messageAt: t0 + 30
+        )
+        show(failed, at: t0 + 30)
+        XCTAssertEqual(model.stagePhase, .failed)
+        XCTAssertEqual(model.statusMessage, UserFacingError.Context.microphone.fallback)
+        show(failed, at: t0 + 39)
+        XCTAssertEqual(model.stagePhase, .idle)
+        XCTAssertNil(model.statusMessage)
+
+        // Orphaned starting job drops cleanly to idle.
+        XCTAssertTrue(starting.isOrphanedJob(at: t0 + KeyboardSnapshot.orphanedJobTimeout + 1))
+        show(starting, at: t0 + KeyboardSnapshot.orphanedJobTimeout + 1)
+        XCTAssertEqual(model.stagePhase, .idle)
+
+        // The recording panel shows the checkmark from the tap; only the dots wait for the mic.
+        let panel = HexKeyRecordingPanel(loudness: { -62 })
+        panel.update(phase: .starting, style: .polished)
+        XCTAssertEqual(panel.scope.phase, .starting)
+        XCTAssertEqual(panel.debugMotionSample()["doneSymbol"], 1)
+        panel.update(phase: .recording, style: .polished)
+        XCTAssertEqual(panel.scope.phase, .recording)
+        XCTAssertEqual(panel.debugMotionSample()["doneSymbol"], 1)
+        panel.tearDown()
+    }
+
+    private func control(in view: UIView, titled title: String) -> UIButton? {
+        for sub in view.subviews {
+            if let button = sub as? UIButton, !button.isHidden, button.configuration?.title == title { return button }
+            if let found = control(in: sub, titled: title) { return found }
+        }
+        return nil
+    }
 }
 
 /// The keyboard's quick dictation-language switch.
@@ -941,7 +1485,7 @@ final class DictationLanguageSwitchTests: XCTestCase {
         )
     }
 
-    /// Experiments › Hinglish offers Hindi in the Hex key's language menu, named Hinglish.
+    /// Labs › Hinglish offers Hindi in the Hex key's language menu, named Hinglish.
     func testHinglishOffersHindiByThatName() throws {
         let suite = "hex.tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -969,6 +1513,38 @@ final class DictationLanguageSwitchTests: XCTestCase {
             DictationLanguageSwitch.choices(current: nil, recent: [], preferred: ["en-US"], supported: ["en-US"], hinglish: true),
             ["en-US"],
             "not offered where Apple has no Hindi"
+        )
+    }
+
+    /// Labs › Greeklish offers Greek in the Hex key's language menu, named Greeklish,
+    /// the way Hinglish offers Hindi.
+    func testGreeklishOffersGreekByThatName() throws {
+        let suite = "hex.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let greeklish = GreeklishSettings(defaults: defaults)
+        let supported = self.supported + ["el-GR"]
+        XCTAssertEqual(DictationLanguageSwitch.nativeName(for: "el-GR", greeklish: greeklish), "Ελληνικά")
+        XCTAssertEqual(
+            DictationLanguageSwitch.choices(current: "de-DE", recent: ["he-IL"], preferred: ["en-US"], supported: supported),
+            ["de-DE", "he-IL", "en-US"]
+        )
+        greeklish.isEnabled = true
+        XCTAssertEqual(DictationLanguageSwitch.nativeName(for: "el-GR", greeklish: greeklish), "Greeklish")
+        XCTAssertEqual(
+            DictationLanguageSwitch.nativeNames(for: ["el-GR", "en-US"], greeklish: greeklish),
+            ["el-GR": "Greeklish", "en-US": "English"]
+        )
+        XCTAssertEqual(
+            DictationLanguageSwitch.choices(
+                current: "de-DE", recent: ["he-IL"], preferred: ["en-US"], supported: supported, greeklish: true
+            ),
+            ["de-DE", "he-IL", "el-GR", "en-US"]
+        )
+        XCTAssertEqual(
+            DictationLanguageSwitch.choices(current: nil, recent: [], preferred: ["en-US"], supported: ["en-US"], greeklish: true),
+            ["en-US"],
+            "not offered where Apple has no Greek"
         )
     }
 

@@ -22,7 +22,7 @@ final class AutocorrectEngineTests: XCTestCase {
         target.autocapitalizationType = UITextAutocapitalizationType.none
         let store = LearnedWordsStore(defaults: defaults)
         let autocorrect = AutocorrectEngine(checker: SystemTextChecker(), learnedWords: store)
-        engine = FullKeyboardEngine(target: target, autocorrect: autocorrect)
+        engine = FullKeyboardEngine(suggestionExecution: .immediate, target: target, autocorrect: autocorrect)
         engine.width = 393
         engine.clock = { [unowned self] in self.now }
         engine.configureForField()
@@ -247,10 +247,13 @@ final class AutocorrectEngineTests: XCTestCase {
 
     /// Types `text` at the keys' centres into a new field, with the typing model's word pairs,
     /// and returns the field's text.
-    private func typedWithContext(_ text: String, then: ((FullKeyboardEngine) -> Void)? = nil) throws -> String {
+    private func typedWithContext(
+        _ text: String, learning: TypingLearning? = nil, then: ((FullKeyboardEngine) -> Void)? = nil
+    ) throws -> String {
         let field = FixtureTextTarget()
         field.autocapitalizationType = UITextAutocapitalizationType.none
         let keys = FullKeyboardEngine(
+            suggestionExecution: .immediate,
             target: field,
             autocorrect: AutocorrectEngine(checker: SystemTextChecker(), learnedWords: LearnedWordsStore(defaults: defaults))
         )
@@ -258,6 +261,7 @@ final class AutocorrectEngineTests: XCTestCase {
         keys.clock = { [unowned self] in self.now }
         keys.letterOdds = try XCTUnwrap(TypingDecoderModel.bundled("en"))
         keys.configureForField()
+        if let learning { keys.autocorrect.applyLearning(learning) }
         let saved = engine
         engine = keys
         defer { engine = saved }
@@ -287,7 +291,9 @@ final class AutocorrectEngineTests: XCTestCase {
             ("as well as ", "as well as "),
             ("till hell freezes over ", "till hell freezes over "),
             ("hell be here ", "he'll be here "),
-            ("were going home ", "were going home "),
+            ("were going home ", "we're going home "),
+            ("they were going home ", "they were going home "),
+            ("were you there ", "were you there "),
         ]
         for (typed, expected) in cases {
             XCTAssertEqual(try typedWithContext(typed), expected, typed)
@@ -326,22 +332,46 @@ final class AutocorrectEngineTests: XCTestCase {
         XCTAssertEqual(own, "you're mother ", "an apostrophe you typed yourself stays")
     }
 
+    /// Dax: Typing insights listed "its → it's 20×", yet "its" never became "it's": a learned
+    /// fix waited for a word iOS doesn't know, and the words around "its" decided alone. Your
+    /// own fixes now lean the choice; a clear possessive still stays.
+    func testYourOwnApostropheFixesLeanItsTowardIts() throws {
+        let fixes = (0..<20).map { TypingJournalCorrection(kind: .retyped, typed: "its", final: "it's", at: Double($0)) }
+        let learned = TypingLearning.derive(from: fixes)
+        XCTAssertEqual(learned.apostropheLeans["its"] ?? 0, log(21), accuracy: 0.001)
+        let cases: [(String, String)] = [
+            ("its fine ", "it's fine "),
+            ("what its learned ", "what it's learned "),
+            ("for its when ", "for it's when "),
+            ("the dog wagged its tail ", "the dog wagged its tail "),
+            ("winter is on its way ", "winter is on its way "),
+        ]
+        for (typed, expected) in cases {
+            XCTAssertEqual(try typedWithContext(typed, learning: learned), expected, typed)
+        }
+        XCTAssertEqual(try typedWithContext("for its when "), "for its when ", "without your history the words around it decide alone")
+
+        // An undo leans back without blocking "its" for good.
+        let undone = TypingLearning.derive(from: fixes + [TypingJournalCorrection(kind: .undone, typed: "it's", final: "its", at: 30)])
+        XCTAssertFalse(undone.rejected.contains("its"))
+        XCTAssertEqual(undone.apostropheLeans["its"] ?? 0, log(21.0 / 2), accuracy: 0.001)
+        XCTAssertEqual(try typedWithContext("its fine ", learning: undone), "it's fine ")
+        XCTAssertEqual(learned.apostropheLean(from: "it's", to: "its"), 0, "an it's autocorrect made isn't leaned twice")
+        XCTAssertEqual(learned.apostropheLean(from: "its", to: "it's"), log(21), accuracy: 0.001)
+    }
+
     /// The next word's space revised the word before. As on Apple's keyboard (black box, iOS
     /// 27.2: "well see " became "We’ll see ", and after delete its bubble offered "Well see"),
     /// delete takes only the space and the strip offers both words as typed; tapping it puts
     /// them back, and the words you kept stay.
     func testDeleteAfterARevisionOffersBothWordsBack() throws {
+        let revert = KeyboardSuggestion(displayText: "well see", replacement: "well see", kind: .revert)
         let text = try typedWithContext("well see ") { keys in
             XCTAssertEqual(keys.target.documentContextBeforeInput, "we'll see ")
-            keys.deleteBackward()
-            XCTAssertEqual(keys.target.documentContextBeforeInput, "we'll see")
-            let revert = KeyboardSuggestion(displayText: "well see", replacement: "well see", kind: .revert)
             XCTAssertEqual(keys.suggestions.first, revert)
-            keys.acceptSuggestion(revert)
-            XCTAssertEqual(keys.target.documentContextBeforeInput, "well see")
-            let space = keys.layout.key(.space)!.frame
-            keys.touchBegan(id: 1, at: CGPoint(x: space.midX, y: space.midY))
-            keys.touchEnded(id: 1, at: CGPoint(x: space.midX, y: space.midY))
+            keys.deleteBackward()
+            XCTAssertEqual(keys.target.documentContextBeforeInput, "well see ")
+            XCTAssertTrue(keys.suggestions.contains { $0.kind == .secondary && $0.replacement == "we'll see" })
         }
         XCTAssertEqual(text, "well see ")
     }
@@ -368,7 +398,8 @@ final class AutocorrectEngineTests: XCTestCase {
         tap(.space)
         XCTAssertEqual(target.text, "teh ")
 
-        // 4. Keeping `"teh"` a second time via Slot 0 persists it in App Group `learnedWords`.
+        // 4. The first revert already persisted it; another keep remains idempotent.
+        XCTAssertTrue(LearnedWordsStore(defaults: defaults).contains("teh"))
         typeWord("teh")
         engine.acceptSuggestion(engine.suggestions[0])
         XCTAssertEqual(target.text, "teh teh ")
@@ -385,7 +416,7 @@ final class AutocorrectEngineTests: XCTestCase {
         func fresh() {
             target = FixtureTextTarget()
             target.autocapitalizationType = UITextAutocapitalizationType.none
-            engine = FullKeyboardEngine(target: target, autocorrect: AutocorrectEngine(checker: SystemTextChecker(), learnedWords: LearnedWordsStore(defaults: defaults)))
+            engine = FullKeyboardEngine(suggestionExecution: .immediate, target: target, autocorrect: AutocorrectEngine(checker: SystemTextChecker(), learnedWords: LearnedWordsStore(defaults: defaults)))
             engine.width = 393
             engine.clock = { [unowned self] in self.now }
             engine.configureForField()
@@ -442,6 +473,297 @@ final class AutocorrectEngineTests: XCTestCase {
         XCTAssertFalse(LearnedWordsStore(defaults: defaults).contains("teh"))
     }
 
+    /// The first keep makes a word a learned one, whichever keyboard process it comes in, and
+    /// ends the count of the sessions it stood in.
+    func testAKeepLearnsAWordOnItsWayAtOnce() {
+        LearnedWordsStore.beginSession()
+        let first = LearnedWordsStore(defaults: defaults)
+        XCTAssertFalse(first.recordStood("Quorvex"), "one session is not three")
+        XCTAssertEqual(first.pendingCounts(for: "quorvex")?.sessions, 1)
+        XCTAssertNotNil(defaults.data(forKey: "keyboard.learnedWords.pending"))
+
+        let second = LearnedWordsStore(defaults: defaults)
+        XCTAssertEqual(second.pendingCounts(for: "quorvex")?.sessions, 1, "another process reads the count")
+        second.recordExplicitKeep("quorvex")
+        XCTAssertTrue(second.contains("quorvex"), "the first keep learns it")
+        XCTAssertTrue(LearnedWordsStore(defaults: defaults).contains("quorvex"))
+        XCTAssertNil(second.pendingCounts(for: "quorvex"), "learned: nothing left on the way")
+        XCTAssertNil(defaults.data(forKey: "keyboard.learnedWords.pending"))
+
+        // Learn how I type off: the sessions stay in the keyboard's memory and nothing new is
+        // stored; a keep is stored at once all the same.
+        TypingJournalSettings(defaults: defaults).isEnabled = false
+        let memory = LearnedWordsStore(defaults: defaults)
+        LearnedWordsStore.beginSession()
+        XCTAssertFalse(memory.recordStood("brillig"))
+        XCTAssertEqual(memory.pendingCounts(for: "brillig")?.sessions, 1)
+        XCTAssertNil(defaults.data(forKey: "keyboard.learnedWords.pending"))
+        XCTAssertNil(LearnedWordsStore(defaults: defaults).pendingCounts(for: "brillig"), "another process starts from nothing")
+        memory.recordExplicitKeep("brillig")
+        XCTAssertTrue(LearnedWordsStore(defaults: defaults).contains("brillig"))
+        XCTAssertNil(memory.pendingCounts(for: "brillig"))
+        TypingJournalSettings(defaults: defaults).isEnabled = true
+    }
+
+    func testAWordThatStoodCountsOnceASessionIsLearnedAtThreeAndGoesStale() throws {
+        var clock: TimeInterval = 1_800_000_000
+        let day: TimeInterval = 86_400
+        func store() -> LearnedWordsStore {
+            let store = LearnedWordsStore(defaults: defaults)
+            store.now = { clock }
+            return store
+        }
+        XCTAssertEqual(LearnedWordsStore.sessionsToLearn, 3)
+
+        LearnedWordsStore.beginSession()
+        let first = store()
+        XCTAssertFalse(first.recordStood("moonquill"))
+        XCTAssertFalse(first.recordStood("Moonquill"), "once a session, however often")
+        XCTAssertEqual(first.pendingCounts(for: "moonquill"), LearnedWordsStore.Pending(sessions: 1, day: Int(clock / day)))
+        LearnedWordsStore.beginSession()
+        XCTAssertFalse(store().recordStood("moonquill"), "another keyboard process, another session")
+        XCTAssertFalse(store().contains("moonquill"))
+        clock += 3 * day
+        LearnedWordsStore.beginSession()
+        let third = store()
+        XCTAssertTrue(third.recordStood("moonquill"), "the third session makes it a learned word")
+        XCTAssertTrue(LearnedWordsStore(defaults: defaults).contains("moonquill"))
+        XCTAssertNil(third.pendingCounts(for: "moonquill"))
+        XCTAssertFalse(third.recordStood("moonquill"), "a learned word counts no more")
+
+        // One session, then nothing for two months: it starts over.
+        LearnedWordsStore.beginSession()
+        XCTAssertFalse(store().recordStood("brillig"))
+        clock += Double(LearnedWordsStore.pendingDays + 1) * day
+        LearnedWordsStore.beginSession()
+        let later = store()
+        XCTAssertNil(later.pendingCounts(for: "brillig"), "stale")
+        XCTAssertFalse(later.recordStood("brillig"))
+        XCTAssertEqual(later.pendingCounts(for: "brillig")?.sessions, 1)
+
+        // Never more than `maxPending` on the way: the ones seen longest ago go first.
+        let letters = Array("abcdefghijklmnopqrstuvwxyz")
+        func word(_ i: Int) -> String { "zq" + String([letters[i / 26 % 26], letters[i % 26], letters[i / 676]]) }
+        for i in 0..<(LearnedWordsStore.maxPending + 50) {
+            if i == 100 { clock += day }
+            later.recordStood(word(i))
+        }
+        let stored = try JSONDecoder().decode(
+            [String: LearnedWordsStore.Pending].self, from: XCTUnwrap(defaults.data(forKey: "keyboard.learnedWords.pending"))
+        )
+        XCTAssertEqual(stored.count, LearnedWordsStore.maxPending)
+        XCTAssertTrue((100..<(LearnedWordsStore.maxPending + 50)).allSatisfy { stored[word($0)] != nil }, "the day's words all stay")
+        XCTAssertEqual((0..<100).filter { stored[word($0)] != nil }.count, 49, "and of the day before's (\"brillig\" too) only what fits")
+        XCTAssertLessThan(try XCTUnwrap(defaults.data(forKey: "keyboard.learnedWords.pending")).count, 32 * 1024)
+
+        // Delete what Hex learned takes the words and the counts, in a keyboard that holds them too.
+        TypingJournal.delete(in: nil, settings: TypingJournalSettings(defaults: defaults))
+        XCTAssertNil(defaults.data(forKey: "keyboard.learnedWords.pending"))
+        XCTAssertNil(defaults.data(forKey: LearnedWordsStore.defaultsKey))
+        XCTAssertFalse(later.contains("moonquill"))
+        XCTAssertNil(later.pendingCounts(for: "brillig"))
+        XCTAssertFalse(later.recordStood("brillig"), "and starts from nothing")
+        XCTAssertEqual(later.pendingCounts(for: "brillig")?.sessions, 1)
+    }
+
+    func testOwnWordShapeTakesAnyScriptAndApostrophesInside() {
+        for word in ["zephyrterm", "Moonquill", "o'brien", "żółw", "naïve", "привет", "п'ять", "καλημέρα", "한국어", "McQuorv", "iOSish"] {
+            XCTAssertTrue(AutocorrectEngine.hasOwnWordShape(word), word)
+        }
+        for word in ["", "ab", "NASA", "ÉTÉ", "soooo", "Ayeee", "'tis", "tis'", "o''b", "abc1", "a.b", "a-b", "снег2", String(repeating: "ab", count: 17)] {
+            XCTAssertFalse(AutocorrectEngine.hasOwnWordShape(word), word)
+        }
+    }
+
+    /// A keyboard in a plain field with Learn how I type on, a dictionary that knows only
+    /// `checker`'s words and, unless `readsTaps` is false, English's typing model reading the
+    /// taps (Spatial autocorrect): each call is a new keyboard process and session, as when
+    /// iOS brings the keyboard back.
+    private func learningKeyboard(
+        _ checker: StubChecker, journal: TypingJournal?, readsTaps: Bool = true, configure: (FixtureTextTarget) -> Void = { _ in }
+    ) {
+        target = FixtureTextTarget()
+        target.autocapitalizationType = UITextAutocapitalizationType.none
+        configure(target)
+        engine = FullKeyboardEngine(suggestionExecution: .immediate, target: target, autocorrect: AutocorrectEngine(checker: checker, learnedWords: LearnedWordsStore(defaults: defaults)))
+        engine.width = 393
+        engine.clock = { [unowned self] in self.now }
+        engine.journal = journal
+        if readsTaps, let model = TypingDecoderModel.bundled("en") { engine.autocorrect.decoder = TypingDecoder(model: model) }
+        engine.configureForField()
+    }
+
+    func testAWordNoDictionaryKnowsIsLearnedOnceItStoodInThreeSessions() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("own-words-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = TypingJournal(directory: directory, settings: TypingJournalSettings(defaults: defaults))
+        let checker = StubChecker()
+        checker.valid = ["send", "it", "to", "now", "the", "is", "up", "with", "see", "you", "and", "ok", "on"]
+        checker.guessTable = [
+            "zorblatix": ["zodiac", "oblation"], "irrelivant": ["irrelevant"],
+            "nazkonalita": ["nazionalità"], "zolwik": ["żółwik"],
+        ]
+        func sessions(of word: String) -> Int? { LearnedWordsStore(defaults: defaults).pendingCounts(for: word)?.sessions }
+        func learned(_ word: String) -> Bool { LearnedWordsStore(defaults: defaults).contains(word) }
+
+        learningKeyboard(checker, journal: journal)
+        typeWord("send zorblatix")
+        XCTAssertNil(sessions(of: "zorblatix"), "not while it is being typed")
+        typeWord(" ")
+        XCTAssertNil(sessions(of: "zorblatix"), "nor until the next word shows it stood")
+        typeWord("now ")
+        XCTAssertEqual(target.text, "send zorblatix now ")
+        XCTAssertEqual(sessions(of: "zorblatix"), 1)
+        typeWord("zorblatix is up ")
+        XCTAssertEqual(sessions(of: "zorblatix"), 1, "once a session")
+
+        // The last word of a message is followed by nothing: it never counts.
+        learningKeyboard(checker, journal: journal)
+        typeWord("see zorblatix")
+        tap(.returnKey)
+        XCTAssertEqual(sessions(of: "zorblatix"), 1)
+
+        // Erased right after, or changed: it didn't stand.
+        learningKeyboard(checker, journal: journal)
+        typeWord("zorblatix ")
+        for _ in 0..<10 { tap(.delete) }
+        typeWord("now is ")
+        XCTAssertEqual(target.text, "now is ")
+        XCTAssertEqual(sessions(of: "zorblatix"), 1, "typed over: it didn't stand")
+
+        learningKeyboard(checker, journal: journal)
+        typeWord("the zorblatix is ")
+        XCTAssertEqual(sessions(of: "zorblatix"), 2)
+        XCTAssertFalse(learned("zorblatix"))
+
+        learningKeyboard(checker, journal: journal)
+        typeWord("with Zorblatix and ")
+        XCTAssertTrue(learned("zorblatix"), "the third session")
+        XCTAssertNil(sessions(of: "zorblatix"))
+        XCTAssertTrue(engine.autocorrect.knowsAsTyped("zorblatix"))
+        XCTAssertFalse(engine.autocorrect.isOwnWordCandidate("zorblatix"), "a learned word is no candidate")
+
+        // A word one edit from a dictionary word is more likely a slip of it: only keeping it
+        // over a correction teaches that, however often it stands.
+        XCTAssertTrue(engine.autocorrect.looksLikeASlip("irrelivant"))
+        XCTAssertFalse(engine.autocorrect.looksLikeASlip("zorblatix"), "\"zodiac\" and \"oblation\" are no single slip away")
+        XCTAssertTrue(engine.autocorrect.looksLikeASlip("nazkonalita"), "one slip, whatever accent was left out with it")
+        XCTAssertTrue(engine.autocorrect.looksLikeASlip("zolwik"), "its marks alone left out")
+        for _ in 0..<4 {
+            LearnedWordsStore.beginSession()
+            XCTAssertFalse(engine.autocorrect.noteStood("irrelivant"))
+        }
+        XCTAssertFalse(learned("irrelivant"))
+        XCTAssertNil(sessions(of: "irrelivant"))
+
+        // Any script, with its own letters: three sessions of a Cyrillic and a Polish word.
+        for word in ["лямбда", "żółwik", "д'артаньян"] {
+            for _ in 0..<3 {
+                LearnedWordsStore.beginSession()
+                engine.autocorrect.noteStood(word)
+            }
+            XCTAssertTrue(learned(word), word)
+        }
+        // An elision or a contraction of a word the dictionary knows is no new word.
+        checker.valid.formUnion(["effet", "all"])
+        XCTAssertFalse(engine.autocorrect.isOwnWordCandidate("l'effet"))
+        XCTAssertFalse(engine.autocorrect.isOwnWordCandidate("y'all"))
+        XCTAssertTrue(engine.autocorrect.isOwnWordCandidate("d'artagnan"))
+        // Words the dictionary knows, in lowercase or as a name, are no candidates at all.
+        checker.capitalised = ["Mary"]
+        XCTAssertFalse(engine.autocorrect.isOwnWordCandidate("send"))
+        XCTAssertFalse(engine.autocorrect.isOwnWordCandidate("mary"))
+        XCTAssertFalse(engine.autocorrect.isOwnWordCandidate("NASA"))
+        XCTAssertTrue(engine.autocorrect.isOwnWordCandidate("zephyrterm"))
+    }
+
+    func testOwnWordsAreNeverLearnedWhereLearnHowITypeMayNot() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("own-words-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = TypingJournal(directory: directory, settings: TypingJournalSettings(defaults: defaults))
+        let checker = StubChecker()
+        checker.valid = ["send", "now", "is", "up"]
+        func counted(journal: TypingJournal?, readsTaps: Bool = true, _ configure: (FixtureTextTarget) -> Void) -> Int {
+            defaults.removeObject(forKey: "keyboard.learnedWords.pending")
+            for _ in 0..<3 {
+                learningKeyboard(checker, journal: journal, readsTaps: readsTaps, configure: configure)
+                for ch in "send zorblat now is up " {
+                    // Fields with their own keys (URL, email) may have no space bar where a text field's is.
+                    guard let key = engine.layout.key(ch == " " ? .space : .character(String(ch))) else { continue }
+                    engine.touchBegan(id: 1, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
+                    engine.touchEnded(id: 1, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
+                }
+            }
+            let store = LearnedWordsStore(defaults: defaults)
+            return store.contains("zorblat") ? 3 : store.pendingCounts(for: "zorblat")?.sessions ?? 0
+        }
+        XCTAssertEqual(counted(journal: journal) { _ in }, 3, "a plain field, Learn how I type on")
+        TypingJournal.delete(in: nil, settings: TypingJournalSettings(defaults: defaults))
+        XCTAssertEqual(counted(journal: nil) { _ in }, 0, "Learn how I type off")
+        XCTAssertEqual(counted(journal: journal, readsTaps: false) { _ in }, 0, "no typing model reads the taps: a slip of a known word would stand too")
+        XCTAssertEqual(counted(journal: journal) { $0.textContentType = .password }, 0)
+        XCTAssertEqual(counted(journal: journal) { $0.textContentType = .oneTimeCode }, 0)
+        XCTAssertEqual(counted(journal: journal) { $0.textContentType = .username }, 0)
+        XCTAssertEqual(counted(journal: journal) { $0.textContentType = .emailAddress }, 0)
+        XCTAssertEqual(counted(journal: journal) { $0.textContentType = .URL }, 0)
+        XCTAssertEqual(counted(journal: journal) { $0.isSecureTextEntry = true }, 0)
+        XCTAssertEqual(counted(journal: journal) { $0.keyboardType = .URL }, 0)
+        XCTAssertEqual(counted(journal: journal) { $0.keyboardType = .emailAddress }, 0)
+        XCTAssertEqual(counted(journal: journal) { $0.keyboardType = .numberPad }, 0)
+        XCTAssertEqual(counted(journal: journal) { $0.autocorrectionType = .no }, 0)
+        XCTAssertEqual(counted(journal: journal) { $0.keyboardType = .webSearch }, 3, "web search learns as a plain field")
+    }
+
+    /// A thumb that lands off its keys types the same wrong letters every time, so a word
+    /// whose taps sit nearer other letters, by the centres Hex reads for you, never counts
+    /// as your own however often it stands (`AutocorrectEngine.tapsFit`).
+    func testAWordWhoseTapsFitOtherLettersNeverCountsAsYourOwn() throws {
+        let keys = try XCTUnwrap(TypingDecoder.Keys(layout: engine.layout))
+        func centres(_ word: String) -> [CGPoint?] { word.map { keys.centres[$0] } }
+        XCTAssertTrue(AutocorrectEngine.tapsFit("zorblat", taps: centres("zorblat"), keys: keys))
+        XCTAssertTrue(AutocorrectEngine.tapsFit("Zorblat", taps: centres("zorblat"), keys: keys), "a capital is the same key")
+        XCTAssertTrue(AutocorrectEngine.tapsFit("o'brien", taps: centres("brien"), keys: keys), "the taps since the apostrophe")
+        XCTAssertFalse(AutocorrectEngine.tapsFit("zorblat", taps: centres("blat"), keys: keys), "a word begun before the keys saw it")
+        XCTAssertFalse(AutocorrectEngine.tapsFit("zorblat", taps: [], keys: keys))
+        XCTAssertFalse(AutocorrectEngine.tapsFit("zorblat", taps: centres("zorblat"), keys: nil))
+        var picked = centres("zorblat")
+        picked[2] = nil
+        XCTAssertTrue(AutocorrectEngine.tapsFit("zorblat", taps: picked, keys: keys), "a letter picked from a menu has no tap to doubt")
+        // The same taps, read with centres most of a key to the right: each sits nearer the key on its left.
+        let offsets = Dictionary(uniqueKeysWithValues: keys.centres.keys.map { ($0, CGVector(dx: 0.6 * keys.pitch.width, dy: 0)) })
+        let shifted = try XCTUnwrap(TypingDecoder.Keys(layout: engine.layout, offsets: offsets))
+        XCTAssertFalse(AutocorrectEngine.tapsFit("zorblat", taps: centres("zorblat"), keys: shifted))
+
+        // Through the keys, the decoder reading this thumb a fifth of a key right of every key.
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("own-words-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = TypingJournal(directory: directory, settings: TypingJournalSettings(defaults: defaults))
+        let checker = StubChecker()
+        checker.valid = ["send", "now", "is", "up"]
+        let lean = 0.2 * keys.pitch.width
+        func typed(_ word: String, slipAt slip: Int?) {
+            learningKeyboard(checker, journal: journal)
+            engine.tapOffsets = Dictionary(uniqueKeysWithValues: keys.centres.keys.map { ($0, CGVector(dx: lean, dy: 0)) })
+            typeWord("send ")
+            for (i, ch) in word.enumerated() {
+                let frame = engine.layout.key(.character(String(ch)))!.frame
+                // A slip lands just inside the key by its left edge, where this thumb puts the key before it.
+                tap(at: CGPoint(x: i == slip ? frame.minX + 1 : frame.midX + lean, y: frame.midY))
+            }
+            typeWord(" now is ")
+        }
+        let store = LearnedWordsStore(defaults: defaults)
+        for _ in 0..<3 { typed("zorblat", slipAt: 1) }
+        XCTAssertEqual(target.text, "send zorblat now is ")
+        XCTAssertNil(store.pendingCounts(for: "zorblat"), "the o's tap sits nearer i by this thumb's centres")
+        XCTAssertFalse(store.contains("zorblat"))
+        for _ in 0..<3 { typed("zorblat", slipAt: nil) }
+        XCTAssertTrue(LearnedWordsStore(defaults: defaults).contains("zorblat"), "typed where this thumb lands, it is theirs")
+    }
+
     func testQwertyAdjacencyPrefersPhysicalNeighbor() {
         let near = AutocorrectEngine.singleEditKeyboardCost(from: "tge", to: "the")!
         let far = AutocorrectEngine.singleEditKeyboardCost(from: "tpe", to: "the")!
@@ -451,10 +773,10 @@ final class AutocorrectEngineTests: XCTestCase {
 
     func testALayoutWithoutADictionaryNeverCorrectsIntoEnglish() {
         engine.autocorrect.loadLexiconEntries([("omw", "On my way!")])
-        engine.autocorrect.setLanguage(.norwegian, available: ["en_US", "en"])
+        engine.autocorrect.setLanguage(.czech, available: ["en_US", "en"])
         XCTAssertFalse(engine.autocorrect.hasDictionary)
         typeWord("teh")
-        XCTAssertTrue(engine.suggestions.isEmpty, "no English suggestions for Norwegian")
+        XCTAssertTrue(engine.suggestions.isEmpty, "no English suggestions for Czech")
         tap(.space)
         XCTAssertEqual(target.text, "teh ")
         typeWord("omw")
@@ -593,6 +915,17 @@ final class AutocorrectEngineTests: XCTestCase {
         XCTAssertNil(fix(polish, "zolw"), "three diacritics are three edits on another layout")
     }
 
+    /// Polish reads its own word list beside the model, so an everyday word the corpus never
+    /// wrote ("postuje") is a word typed as it is: space leaves it alone rather than reading it
+    /// as a new word or correcting it (issue #3717).
+    func testPolishLeavesEverydayWordsTheCorpusMisses() {
+        engine.language = .polish
+        for word in ["postować", "postuje", "postuję", "postujesz", "postują"] {
+            XCTAssertTrue(engine.autocorrect.knowsAsTyped(word), word)
+        }
+        XCTAssertTrue(engine.autocorrect.hasWords, "the list alone is words enough without a system dictionary")
+    }
+
     /// Greek types with iOS's el dictionary, and a tonos or diaeresis left out is the cheapest
     /// fix there is, however many ("καλημερα" -> "καλημέρα", "αυπνια" -> "αϋπνία"), as a
     /// missing Polish diacritic is, and so is σ where the word ends in ς; other languages keep
@@ -650,6 +983,33 @@ final class AutocorrectEngineTests: XCTestCase {
         XCTAssertEqual(AutocorrectEngine.sentenceStarters(.czech).count, 3)
     }
 
+    /// Slovak follows Czech: with an iPhone's sk dictionary, háčky, čárky, the vokáň and the
+    /// dĺžeň left out are the cheapest fix ("dakujem" -> "ďakujem", "kon" -> "kôň"); a word it
+    /// knows stays. Without one (the iOS 26.5 and 27.2 simulators list no sk), nothing is
+    /// changed or suggested, never Czech's dictionary in its place.
+    func testSlovakFollowsCzechAndGuessesNothingWithoutADictionary() {
+        XCTAssertEqual(AutocorrectEngine.singleEditKeyboardCost(from: "dakujem", to: "ďakujem", language: .slovak)!, 0.15, accuracy: 0.001)
+        XCTAssertEqual(AutocorrectEngine.singleEditKeyboardCost(from: "kon", to: "kôň", language: .slovak)!, 0.20, accuracy: 0.001)
+        let slovak = stubbed {
+            $0.valid = ["ďakujem", "kôň", "ľudia", "dobrý", "je"]
+            $0.guessTable = ["dakujem": ["ďakujem"], "ludia": ["ľudia"], "dobry": ["dobrý"]]
+        }
+        slovak.setLanguage(.slovak, available: ["sk", "en_US"])
+        XCTAssertTrue(slovak.hasDictionary)
+        XCTAssertEqual(fix(slovak, "dakujem"), "ďakujem")
+        XCTAssertEqual(fix(slovak, "Ludia"), "Ľudia")
+        XCTAssertEqual(fix(slovak, "dobry"), "dobrý")
+        XCTAssertNil(fix(slovak, "je"), "a word stays")
+        XCTAssertEqual(AutocorrectEngine.sentenceStarters(.slovak), ["to", "ja", "ale"])
+        XCTAssertEqual(AutocorrectEngine.commonWords(.slovak), ["a", "sa", "je", "v", "na", "to"])
+
+        slovak.setLanguage(.slovak, available: ["cs_CZ", "hu_HU", "pl_PL", "en_US"])
+        XCTAssertFalse(slovak.hasDictionary)
+        XCTAssertNil(fix(slovak, "dakujem"), "as typed")
+        XCTAssertTrue(slovak.suggestions(beforeInput: "dakuj", field: .text, autocorrectionType: .default).isEmpty)
+        XCTAssertTrue(slovak.suggestions(beforeInput: "", field: .text, autocorrectionType: .default).isEmpty)
+    }
+
     /// Hungarian types with iOS's hu dictionary, and a missing accent is the cheapest fix there
     /// is, however many a word lacks ("koszonom" -> "köszönöm", "kesobb" -> "később"); ő and ű
     /// are o and u with the combining double acute, so each is one edit like á or é, where
@@ -698,6 +1058,60 @@ final class AutocorrectEngineTests: XCTestCase {
         XCTAssertNil(fix(hungarian, "is"), "is is one too")
         hungarian.setLanguage(.spanish, available: ["hu", "es_ES"])
         XCTAssertNil(fix(hungarian, "koszonom"), "three accents are three edits on another layout")
+    }
+
+    /// Swedish uses the iPhone's sv dictionary, a real one on the iOS 26.5 and 27.2 simulators
+    /// (it rejects "qzxjvkq" and guesses "köttbullar" for "kottbullar", "tack" for "tacck"), as
+    /// Hungarian does; English's fixes stay off ("i" is "in"). Where iOS lists no sv, nothing is
+    /// changed or suggested, never Norwegian's or Danish's words in its place.
+    func testSwedishUsesTheIPhonesDictionaryAndNeverAnotherLanguages() {
+        let swedish = stubbed {
+            $0.valid = ["köttbullar", "läsa", "små", "tack", "hej", "i", "och", "jag"]
+            $0.guessTable = ["kottbullar": ["köttbullar", "köttbullars"], "lasa": ["läsa", "låsa"], "sma": ["små", "sam"], "tacck": ["tack"]]
+        }
+        swedish.setLanguage(.swedish, available: ["nb_NO", "da_DK", "sv_SE", "en_US"])
+        XCTAssertTrue(swedish.hasDictionary)
+        XCTAssertEqual(fix(swedish, "kottbullar"), "köttbullar")
+        XCTAssertEqual(fix(swedish, "Lasa"), "Läsa")
+        XCTAssertEqual(fix(swedish, "sma"), "små")
+        XCTAssertEqual(fix(swedish, "tacck"), "tack")
+        XCTAssertNil(fix(swedish, "hej"), "a word stays")
+        XCTAssertNil(fix(swedish, "i"), "Swedish \"i\" means \"in\"")
+        XCTAssertEqual(AutocorrectEngine.sentenceStarters(.swedish), ["jag", "det", "vi"])
+        XCTAssertEqual(AutocorrectEngine.clauseStarters(.swedish), ["och", "men", "jag"])
+        XCTAssertEqual(AutocorrectEngine.commonWords(.swedish), ["och", "i", "att", "det", "som", "en"])
+        XCTAssertEqual(AutocorrectEngine.sentenceStarters(.norwegian), ["jeg", "det", "vi"], "Norwegian's unchanged")
+
+        swedish.setLanguage(.swedish, available: ["nb_NO", "da_DK", "fi_FI", "en_US"])
+        XCTAssertFalse(swedish.hasDictionary)
+        XCTAssertNil(fix(swedish, "kottbullar"), "as typed")
+        XCTAssertTrue(swedish.suggestions(beforeInput: "kottb", field: .text, autocorrectionType: .default).isEmpty)
+    }
+
+    /// Dutch types with iOS's nl dictionary, no typing model of its own: a missing diaeresis or
+    /// acute is the cheapest fix there is ("ideeen" -> "ideeën", "Belgie" -> "België",
+    /// "geinteresseerd" -> "geïnteresseerd"), and a word the dictionary knows stays ("een",
+    /// "zee"). The fixes run against a stub dictionary answering as an iPhone's would.
+    func testDutchRestoresAMissingDiaeresis() {
+        XCTAssertEqual(AutocorrectEngine.singleEditKeyboardCost(from: "ideeen", to: "ideeën", language: .dutch)!, 0.15, accuracy: 0.001)
+        XCTAssertEqual(AutocorrectEngine.singleEditKeyboardCost(from: "geinteresseerd", to: "geïnteresseerd", language: .dutch)!, 0.15, accuracy: 0.001)
+        engine.language = .dutch
+        XCTAssertEqual(engine.autocorrect.language, .dutch)
+        XCTAssertNil(engine.autocorrect.decoder, "no Dutch typing model")
+        XCTAssertEqual(AutocorrectEngine.sentenceStarters(.dutch).count, 3)
+        XCTAssertEqual(AutocorrectEngine.clauseStarters(.dutch).count, 3)
+        XCTAssertEqual(AutocorrectEngine.commonWords(.dutch).count, 6)
+
+        let dutch = stubbed {
+            $0.valid = ["ideeën", "België", "geïnteresseerd", "een", "zee", "zeeën"]
+            $0.guessTable = ["ideeen": ["ideeën"], "belgie": ["België"], "geinteresseerd": ["geïnteresseerd"], "zee": ["zeeën"]]
+        }
+        dutch.setLanguage(.dutch, available: ["nl", "en_US"])
+        XCTAssertEqual(fix(dutch, "ideeen"), "ideeën")
+        XCTAssertEqual(fix(dutch, "Belgie"), "België")
+        XCTAssertEqual(fix(dutch, "geinteresseerd"), "geïnteresseerd")
+        XCTAssertNil(fix(dutch, "een"), "a word stays")
+        XCTAssertNil(fix(dutch, "zee"), "zee is a word: never zeeën")
     }
 
     /// TestFlight (build 56): "Autocomplete suggests English words in Czech too." With Czech
@@ -1084,7 +1498,9 @@ final class AutocorrectEngineTests: XCTestCase {
             typeWord(word)
             tap(.space)
         }
-        XCTAssertEqual(target.text, "Bonjour merci the meeting est dont the tomorrow demain ")
+        // French’s validity list also knows "teh" and "demian"; the English partner
+        // must not rewrite either now that validity works without Spatial autocorrect.
+        XCTAssertEqual(target.text, "Bonjour merci the meeting est dont teh tomorrow demian ")
     }
 
     func testTheSystemDictionarySplitsAMissedSpace() {
@@ -1256,6 +1672,87 @@ final class AutocorrectEngineTests: XCTestCase {
         tap(.space)
     }
 
+    /// A slash takes one of Spatial autocorrect's readings only when the taps landed near
+    /// enough the fix's keys to have meant them: a tap squarely on a key may be a name.
+    func testASlashTakesAReadingOnlyWhenItsTapsLandedNearItsKeys() throws {
+        try useDecoder()
+        func typed(_ word: String, slip: (index: Int, toward: Character, by: CGFloat)? = nil) -> String {
+            while target.hasText { target.deleteBackward() }
+            engine.configureForField()
+            for (i, ch) in word.enumerated() {
+                let key = engine.layout.key(.character(String(ch)))!.frame
+                var point = CGPoint(x: key.midX, y: key.midY)
+                if let slip, slip.index == i {
+                    let other = engine.layout.key(.character(String(slip.toward)))!.frame
+                    point = CGPoint(x: point.x + (other.midX - point.x) * slip.by, y: point.y + (other.midY - point.y) * slip.by)
+                }
+                tap(at: point)
+            }
+            tap(.layerSwitch(.numbers))
+            tap(.character("/"))
+            return target.text
+        }
+        XCTAssertEqual(typed("wotk", slip: (2, "r", 0.45)), "work/", "the t tap landed almost on r")
+        XCTAssertEqual(typed("wotk"), "wotk/", "squarely on t")
+        XCTAssertEqual(typed("src"), "src/")
+        XCTAssertEqual(typed("usr"), "usr/", "never a letter added")
+        XCTAssertEqual(typed("alot"), "alot/", "never a missed space")
+        XCTAssertEqual(typed("teh"), "the/", "English's own table of sure fixes still applies")
+        XCTAssertEqual(typed("dont"), "don't/")
+    }
+
+    /// A misspelling typed as it was meant: the letter meant is nowhere near the one typed, so
+    /// no reading of the taps is a word, and the dictionary's first guess, one letter changed
+    /// and a common word, goes in. Short words, names and words near no common word stay.
+    func testSpatialAutocorrectHandsAMisspellingItCantReadToTheDictionary() throws {
+        try useDecoder()
+        /// `off`: how far from their keys' centres the letters' taps land, in points.
+        func typed(_ text: String, off: CGFloat = 0) -> String {
+            while target.hasText { target.deleteBackward() }
+            engine.configureForField()
+            for ch in text {
+                // Marks come from the 123 page; a space after one goes back to the letters.
+                let onLetters = ch.isLetter || ch == " "
+                if onLetters, engine.layout.layer != .letters, ch != " " { tap(.layerSwitch(.letters)) }
+                if !onLetters, engine.layout.layer == .letters { tap(.layerSwitch(.numbers)) }
+                if ch.isLetter, off != 0 {
+                    if ch.isUppercase { tap(.shift) }
+                    let frame = engine.layout.key(.character(ch.lowercased()))!.frame
+                    tap(at: CGPoint(x: frame.midX + off, y: frame.midY + off))
+                } else if onLetters {
+                    typeWord(String(ch))
+                } else {
+                    tap(.character(String(ch)))
+                }
+            }
+            return target.text
+        }
+        XCTAssertEqual(typed("independant "), "independent ")
+        XCTAssertEqual(typed("irrelivant "), "irrelevant ")
+        // A sentence's first word, cased as typed: its taps a point off their keys' centres, as
+        // a thumb's are. Dead on the centres a capitalised word nothing knows is read as a name
+        // you meant, and stays (`TypingDecoder.areCentered`).
+        XCTAssertEqual(typed("Independant ", off: 1), "Independent ", "cased as typed")
+        XCTAssertEqual(typed("Independant "), "Independant ", "a precise unknown name")
+        XCTAssertEqual(typed("so (independant "), "so (independent ", "after an opening mark too")
+        // Nothing near a common word: left as typed, as before.
+        XCTAssertEqual(typed("zorblatix "), "zorblatix ")
+        XCTAssertEqual(typed("kubectl "), "kubectl ")
+        // Under eight letters a word has too many neighbours, and so has a name: left alone.
+        XCTAssertEqual(typed("fadil "), "fadil ")
+        XCTAssertEqual(typed("casilda "), "casilda ")
+        XCTAssertEqual(typed("see Independant "), "see Independant ", "a capital typed by hand mid-sentence says a name")
+        // Glued to a mark before it, it may be part of something else.
+        XCTAssertEqual(typed("ok,independant "), "ok,independant ")
+        // Kept once: never again this session.
+        XCTAssertEqual(typed("independant "), "independent ")
+        tap(.delete)
+        engine.acceptSuggestion(engine.suggestions[0])
+        tap(.space)
+        XCTAssertEqual(target.text, "independant ")
+        typeWord("independant ")
+        XCTAssertEqual(target.text, "independant independant ", "kept: left alone for the session")
+    }
     func testSpatialAutocorrectReadsTapsWithTheWordBefore() throws {
         try useDecoder()
         for word in ["we", "need", "t^"] { typeTaps(word) }
@@ -1331,10 +1828,48 @@ final class AutocorrectEngineTests: XCTestCase {
         }
     }
 
-    /// Settings › Experiments › German spatial autocorrect, off by default, gates German alone.
+    /// Settings › Labs › German spatial autocorrect, off by default, gates German alone.
     /// Without it the Deutsch layout keeps the dictionary engine exactly as before: no word
     /// list either, so no letter odds, no model completions in the strip, and no partner model.
     /// English and Spanish never wait on the experiment.
+    /// French's own word list (`fr.valid`) is read in place and, beside its model, says what is a
+    /// word instead of the phone's dictionary: a real word outside the model counts, letters that
+    /// are no word don't even where iOS's dictionary takes any letters, and a missing system
+    /// dictionary doesn't switch the model off.
+    func testFrenchReadsItsOwnWordList() throws {
+        let list = try XCTUnwrap(HexWordList.bundled("fr"), "fr.valid is bundled")
+        XCTAssertTrue(list.contains("abaissait"))
+        XCTAssertFalse(list.contains("qzxjvkq"))
+        XCTAssertFalse(list.contains(""))
+        let model = try XCTUnwrap(TypingDecoderModel.bundled("fr"))
+        let checker = SystemTextChecker()
+        let autocorrect = AutocorrectEngine(checker: checker, learnedWords: LearnedWordsStore(defaults: defaults))
+        autocorrect.setLanguage(.french, available: [])
+        XCTAssertTrue(autocorrect.hasWords, "validity lists work without the spatial decoder or a system dictionary")
+        autocorrect.decoder = TypingDecoder(model: model)
+        XCTAssertTrue(autocorrect.hasWords, "the model needs no system dictionary")
+        XCTAssertNotNil(checker.ownWords)
+        for word in ["maison", "Maison", "c'est", "c\u{2019}est", "abaissait"] {
+            XCTAssertTrue(checker.isWordValid(word), word)
+        }
+        XCTAssertFalse(checker.isWordValid("qzxjvkq"), "only Hex's words count")
+        // fr.capitals, read in place too: a name the books nearly always capitalise is no word
+        // typed lowercase, and is one with its capital.
+        XCTAssertEqual(HexWordList.bundled("fr", "capitals")?.value(of: "paris"), 100)
+        XCTAssertFalse(checker.isWordValid("paris"))
+        XCTAssertTrue(checker.isWordValid("Paris"))
+        XCTAssertTrue(checker.isWordValid("marie"), "94%: also an ordinary word")
+        XCTAssertEqual(checker.guesses(for: "maisn"), [], "no English guesses for French words")
+        autocorrect.setLanguage(.english, available: ["en_US"])
+        autocorrect.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled("en")))
+        XCTAssertEqual(checker.ownWords?.language, "en")
+        XCTAssertNil(checker.ownWords?.capitals, "English ships an additive en.valid sidecar without replacing UITextChecker capitals")
+        XCTAssertTrue(checker.isWordValid("worktree"))
+        XCTAssertTrue(checker.isWordValid("orchards"))
+        XCTAssertFalse(checker.isWordValid("paris"))
+        XCTAssertTrue(checker.isWordValid("Paris"))
+    }
+
     func testTheGermanTypingModelNeedsItsExperiment() {
         let settings = FullKeyboardSettings(defaults: defaults)
         XCTAssertFalse(settings.germanSpatialAutocorrect, "off by default")
@@ -1352,10 +1887,119 @@ final class AutocorrectEngineTests: XCTestCase {
         XCTAssertEqual(settings.typingModel(for: .spanish)?.language, "es")
     }
 
+    /// Settings › Labs › Swipe typing in more languages (on by default): every language with
+    /// a bundled typing model swipes until turned off; German still waits on its own model
+    /// (Spatial autocorrect and the German experiment), and explicit false narrows back to
+    /// English and Spanish only.
+    func testSwipeTypingInMoreLanguagesWidensTheLayoutsThatSwipe() {
+        let settings = FullKeyboardSettings(defaults: defaults)
+        XCTAssertTrue(settings.swipeMoreLanguages, "on by default for new/unset users")
+        XCTAssertTrue(FullKeyboardSettings(defaults: nil).swipeMoreLanguages)
+        XCTAssertTrue(settings.swipesIn(.english))
+        XCTAssertTrue(settings.swipesIn(.spanish))
+        XCTAssertTrue(settings.swipesIn(.french), "French (France) reads its own model")
+        XCTAssertTrue(settings.swipesIn(.polish))
+        XCTAssertTrue(settings.swipesIn(.italian), "the bundled Italian model supports the multilingual swipe experiment")
+        XCTAssertFalse(settings.swipesIn(.frenchCanadian), "no fr-CA model yet")
+        XCTAssertFalse(settings.swipesIn(.german), "German needs its model first")
+        settings.germanSpatialAutocorrect = true
+        XCTAssertTrue(settings.swipesIn(.german), "with Spatial autocorrect and its experiment on")
+        settings.spatialAutocorrect = false
+        XCTAssertFalse(settings.swipesIn(.german), "Spatial autocorrect off turns it off again")
+
+        settings.swipeMoreLanguages = false
+        XCTAssertFalse(FullKeyboardSettings(defaults: defaults).swipeMoreLanguages, "explicit false preserved")
+        XCTAssertEqual(defaults.object(forKey: "experiments.swipeMoreLanguages") as? Bool, false)
+        XCTAssertTrue(settings.swipesIn(.english))
+        XCTAssertTrue(settings.swipesIn(.spanish))
+        XCTAssertFalse(settings.swipesIn(.french), "off, French keeps a drag as a slide to another key")
+        XCTAssertFalse(settings.swipesIn(.polish))
+        XCTAssertFalse(settings.swipesIn(.german))
+    }
+
+    /// French (France) reads taps with Android's French model (`fr.hextm`): the held-out gate's
+    /// critical cases (an accent left out goes back where the plain spelling is no word; "a"
+    /// typed right stays) and a slip on AZERTY's bottom row. Canada's and Switzerland's French
+    /// have no model of their own yet.
+    func testSpatialAutocorrectReadsFrenchWithItsModel() throws {
+        let settings = FullKeyboardSettings(defaults: defaults)
+        XCTAssertEqual(settings.typingModel(for: .french)?.language, "fr")
+        XCTAssertNil(settings.typingModel(for: .frenchCanadian), "no fr-CA model yet")
+        try useDecoder(.french)
+        for word in ["le", "cafe", "il", "a", "faim", "merxi", "vers", "paris"] { typeTaps(word) }
+        XCTAssertEqual(target.text, "le café il a faim merci vers Paris ", "a name takes its capital from fr.capitals")
+    }
+
     func testSpatialAutocorrectAddsSpanishAccents() throws {
         try useDecoder(.spanish)
         for word in ["esta", "aqui", "manana"] { typeTaps(word) }
         XCTAssertEqual(target.text, "esta aquí mañana ", "\"esta\" is a word too, so it stays")
+    }
+
+    /// #2883: German ä, ö and ü typed as ae, oe and ue become the umlaut on space where only
+    /// the umlaut form is a word ("koennen" -> "können"), never a word one letter off that
+    /// Apple's dictionary lists too ("kennen"), and even where its guesses lack the umlaut form
+    /// ("fuer" lists no "für"). Words the dictionary knows as typed ("neue", "Feuer") stay. The
+    /// stub answers as an iPhone's de_DE dictionary did for the issue's measurements.
+    func testGermanUmlautsTypedAsDigraphsBecomeTheUmlaut() throws {
+        XCTAssertEqual(AutocorrectEngine.singleEditKeyboardCost(from: "koennen", to: "können", language: .german)!, 0.15, accuracy: 0.001)
+        XCTAssertEqual(AutocorrectEngine.singleEditKeyboardCost(from: "fuesse", to: "füsse", language: .german)!, 0.15, accuracy: 0.001)
+        XCTAssertEqual(AutocorrectEngine.singleEditKeyboardCost(from: "aerger", to: "ärger", language: .german)!, 0.15, accuracy: 0.001)
+        XCTAssertEqual(AutocorrectEngine.singleEditKeyboardCost(from: "groessaere", to: "grössäre", language: .german)!, 0.20, accuracy: 0.001)
+        XCTAssertNil(AutocorrectEngine.singleEditKeyboardCost(from: "koennen", to: "können", language: .english), "two edits elsewhere")
+        XCTAssertLessThan(
+            AutocorrectEngine.singleEditKeyboardCost(from: "koennen", to: "können", language: .german)!,
+            AutocorrectEngine.singleEditKeyboardCost(from: "koennen", to: "kennen", language: .german)!
+        )
+        XCTAssertEqual(AutocorrectEngine.umlautRespellings(of: "koennen"), ["können"])
+        XCTAssertEqual(AutocorrectEngine.umlautRespellings(of: "fuesse"), ["füsse"])
+        XCTAssertEqual(AutocorrectEngine.umlautRespellings(of: "aeue").first, "äue", "fewest umlauts first")
+        XCTAssertEqual(AutocorrectEngine.umlautRespellings(of: "aeue").last, "äü")
+        XCTAssertEqual(AutocorrectEngine.umlautRespellings(of: "haus"), [])
+
+        let german = stubbed {
+            $0.valid = ["können", "kennen", "könnte", "möchte", "mochte", "schön", "schone", "hören",
+                        "öffnen", "offnen", "für", "fier", "über", "müssen", "messen", "würde", "wurde",
+                        "fühlen", "fehlen", "hätte", "hatte", "während", "wäre", "natürlich", "ich",
+                        "neue", "feuer", "steuer", "aktuell", "dauer", "poet", "mauer"]
+            $0.capitalised = ["Tür", "Tier", "Käse", "Kaede", "Ärger", "Ware", "Heber", "Horen"]
+            // Apple's guesses as measured: the umlaut form first, a one-edit word further down,
+            // or no umlaut form at all ("fuer").
+            $0.guessTable = [
+                "koennen": ["können", "kennen"], "koennte": ["könnte", "kennte"], "moechte": ["möchte", "mochte"],
+                "schoen": ["schone", "schön"], "hoeren": ["hören", "Horen"], "oeffnen": ["öffnen", "offnen"],
+                "fuer": ["fier"], "ueber": ["über", "Heber"], "muessen": ["müssen", "messen"],
+                "wuerde": ["würde", "wurde"], "fuehlen": ["Fühlen", "fehlen"], "tuer": ["Nuer", "Tue", "Tür"],
+                "aerger": ["Ärger", "arger"], "waehrend": ["während", "wehrend"], "haette": ["hätte", "hatte"],
+                "waere": ["wäre", "Ware"], "kaese": ["Kaede", "Käse"], "aktuel": ["aktuell"],
+            ]
+        }
+        german.setLanguage(.german, available: ["de"])
+        XCTAssertNil(german.decoder, "the dictionary path, without Labs › German spatial autocorrect")
+        let expected = [
+            "koennen": "können", "koennte": "könnte", "moechte": "möchte", "schoen": "schön",
+            "hoeren": "hören", "oeffnen": "öffnen", "fuer": "für", "ueber": "über", "muessen": "müssen",
+            "wuerde": "würde", "fuehlen": "fühlen", "Tuer": "Tür", "Aerger": "Ärger", "waehrend": "während",
+            "haette": "hätte", "waere": "wäre", "Kaese": "Käse", "kaese": "Käse",
+        ]
+        for (typed, word) in expected {
+            XCTAssertEqual(german.replacementOnSpace(beforeInput: "ich " + typed, field: .text, autocorrectionType: .default)?.replacement, word, typed)
+        }
+        for word in ["neue", "Feuer", "Steuer", "aktuell", "Dauer", "Poet", "Mauer"] {
+            XCTAssertNil(fix(german, word), "\(word) is a word as typed")
+        }
+        XCTAssertEqual(fix(german, "aktuel"), "aktuell", "no umlaut form: the one-edit guess as before")
+        XCTAssertNil(fix(german, "FUER"), "all caps stay as typed")
+
+        // Labs › German spatial autocorrect read "wuerde" on its typed keys as "wurde".
+        let layout = KeyboardLayout(width: 393, language: .german)
+        let keys = try XCTUnwrap(TypingDecoder.Keys(layout: layout))
+        german.decoder = TypingDecoder(model: try XCTUnwrap(TypingDecoderModel.bundled("de")))
+        german.decoderKeys = keys
+        for (typed, word) in ["wuerde": "würde", "waere": "wäre", "koennen": "können"] {
+            german.decoderTaps = typed.map { keys.centres[$0]! }
+            XCTAssertEqual(german.replacementOnSpace(beforeInput: "ich " + typed, field: .text, autocorrectionType: .default)?.replacement, word, "spatial \(typed)")
+        }
     }
 
     /// German spells every noun with a capital, and its model is lowercase throughout: a noun
@@ -1414,6 +2058,49 @@ final class AutocorrectEngineTests: XCTestCase {
         typeTaps("zorbiz")
         typeTaps("zorbix")
         XCTAssertEqual(target.text, "Zorbix zorbix ", "a slip in a name from Contacts, and the name typed right")
+    }
+
+    /// X: "it refuses to capitalize I's in sentences". "i", "im", "ill", "ive" and "id" took
+    /// their capital on space, but "i'm", "i'll", "i've" and "i'd" typed with the apostrophe
+    /// stayed lowercase, with smart quotes too (their ’ ends a token). Auto-capitalization off
+    /// adds no capital, as for "i".
+    func testPronounContractionsTypedWithTheirApostropheTakeTheirCapital() {
+        func type(_ text: String) {
+            for ch in text {
+                if ch == "'" {
+                    tap(.layerSwitch(.numbers))
+                    tap(.character("'"))
+                    if engine.layout.layer != .letters { tap(.layerSwitch(.letters)) }
+                } else {
+                    typeWord(String(ch))
+                }
+            }
+        }
+        type("so i'm in and i'd go ")
+        target.smartQuotesType = .default
+        type("i'll say i've ")
+        engine.autoCapitalizes = false
+        type("i'm ")
+        XCTAssertEqual(target.text, "so I'm in and I'd go I\u{2019}ll say I\u{2019}ve i\u{2019}m ")
+    }
+
+    /// Record typing logs: a word of someone's own in capitals ("DONT", from Contacts or one Hex
+    /// learned) was read for a lowercase slip and put in by space. The strip offers it; space
+    /// puts in the next reading that clears the margin ("don't") or leaves what was typed.
+    /// Names and your vocabulary's spellings are as before.
+    func testSpatialAutocorrectOffersYourWordsInCapitalsWithoutPuttingThemIn() throws {
+        try useDecoder()
+        engine.autocorrect.loadLexiconEntries([("DONT", "DONT"), ("ZORBIX", "ZORBIX"), ("Quorvent", "Quorvent")])
+        for letter in "dpnt" { tapCentre(letter) }
+        XCTAssertTrue(engine.suggestions.contains { $0.replacement == "DONT" }, "offered in the strip")
+        tap(.space)
+        for word in ["zorbiz", "quorvemt"] { typeTaps(word) }
+        XCTAssertEqual(target.text, "don't zorbiz Quorvent ")
+        let autocorrect = engine.autocorrect
+        XCTAssertTrue(autocorrect.isOwnCapitals("McQuorv", typed: "mcquorc"), "capitals inside")
+        XCTAssertFalse(autocorrect.isOwnCapitals("DONT", typed: "DPNT"), "typed in capitals")
+        autocorrect.setVocabulary(["GitHub"])
+        XCTAssertFalse(autocorrect.isOwnCapitals("GitHub", typed: "githib"), "your vocabulary's spelling")
     }
 
     /// "th", then the e aimed high 80 ms later, landing on the strip's lower half under its
@@ -1561,6 +2248,7 @@ final class AutocorrectEngineTests: XCTestCase {
         target = FixtureTextTarget()
         target.autocapitalizationType = UITextAutocapitalizationType.none
         engine = FullKeyboardEngine(
+            suggestionExecution: .immediate,
             target: target,
             autocorrect: AutocorrectEngine(checker: checker, learnedWords: LearnedWordsStore(defaults: defaults))
         )
@@ -2024,7 +2712,7 @@ extension AutocorrectEngineTests {
         func typed(profile: Bool) throws -> String {
             target = FixtureTextTarget()
             target.autocapitalizationType = UITextAutocapitalizationType.none
-            engine = FullKeyboardEngine(target: target, autocorrect: AutocorrectEngine(checker: SystemTextChecker(), learnedWords: LearnedWordsStore(defaults: defaults)))
+            engine = FullKeyboardEngine(suggestionExecution: .immediate, target: target, autocorrect: AutocorrectEngine(checker: SystemTextChecker(), learnedWords: LearnedWordsStore(defaults: defaults)))
             engine.width = 393
             engine.clock = { [unowned self] in self.now }
             engine.configureForField()
@@ -2043,7 +2731,7 @@ extension AutocorrectEngineTests {
         func typed(profile: Bool) throws -> String {
             target = FixtureTextTarget()
             target.autocapitalizationType = UITextAutocapitalizationType.none
-            engine = FullKeyboardEngine(target: target, autocorrect: AutocorrectEngine(checker: SystemTextChecker(), learnedWords: LearnedWordsStore(defaults: defaults)))
+            engine = FullKeyboardEngine(suggestionExecution: .immediate, target: target, autocorrect: AutocorrectEngine(checker: SystemTextChecker(), learnedWords: LearnedWordsStore(defaults: defaults)))
             engine.width = 393
             engine.clock = { [unowned self] in self.now }
             engine.configureForField()
@@ -2060,6 +2748,50 @@ extension AutocorrectEngineTests {
         }
         XCTAssertEqual(try typed(profile: false), "the delicate ")
         XCTAssertEqual(try typed(profile: true), "the delicate ")
+    }
+
+    /// Return finishes the word before it as space does: a typo and a missing-apostrophe
+    /// contraction are corrected before the new line goes in.
+    func testReturnFinishesTheWordBeforeTheNewLine() {
+        typeWord("im")
+        tap(.returnKey)
+        XCTAssertEqual(target.text, "I'm\n")
+
+        typeWord("teh")
+        tap(.returnKey)
+        XCTAssertEqual(target.text, "I'm\nthe\n")
+    }
+
+    /// "shed" keeps itself and offers "she'd".
+    func testShedOffersItsContraction() {
+        typeWord("shed")
+        XCTAssertTrue(engine.suggestions.contains { $0.replacement == "she'd" }, "shed offers she'd")
+    }
+
+    func testEnglishContractionTyposFallThroughToCheckerAndTrailingApostropheSuggestsContractions() {
+        XCTAssertEqual(AutocorrectEngine.currentToken(in: "don'"), "don'")
+        XCTAssertEqual(AutocorrectEngine.currentToken(in: "I don'"), "don'")
+        XCTAssertEqual(AutocorrectEngine.currentToken(in: "'hi'"), "hi")
+        XCTAssertEqual(AutocorrectEngine.currentToken(in: "say 'don't'"), "don't")
+
+        let en = stubbed {
+            $0.valid = ["don't", "didn't", "can't", "dogs"]
+            $0.guessTable = [
+                "dom't": ["don’t", "dome"],
+                "didm't": ["didn’t"],
+                "cam't": ["can't", "came"],
+                "dogs'": ["dogs", "dog's"],
+            ]
+        }
+        en.setLanguage(.english, available: ["en_US"])
+        XCTAssertEqual(en.replacementOnSpace(beforeInput: "dom't", field: .text, autocorrectionType: .default)?.replacement, "don't")
+        XCTAssertEqual(en.replacementOnSpace(beforeInput: "didm't", field: .text, autocorrectionType: .default)?.replacement, "didn't")
+        XCTAssertEqual(en.replacementOnSpace(beforeInput: "cam't", field: .text, autocorrectionType: .default)?.replacement, "can't")
+        XCTAssertNil(en.replacementOnSpace(beforeInput: "dogs'", field: .text, autocorrectionType: .default), "plural possessive stays untouched on space")
+
+        let trailing = en.suggestions(beforeInput: "don'", field: .text, autocorrectionType: .default)
+        XCTAssertFalse(trailing.isEmpty)
+        XCTAssertTrue(trailing.contains { $0.replacement == "don't" }, "trailing apostrophe populates contraction completion")
     }
 
     /// Every key's personal centre at the bound, a third of a key to the right, in use.

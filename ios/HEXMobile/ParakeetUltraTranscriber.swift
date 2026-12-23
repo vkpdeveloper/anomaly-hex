@@ -2,10 +2,10 @@ import FluidAudio
 import Foundation
 import os
 
-/// Experiments › Multilingual model (Parakeet): Parakeet Ultra (`ParakeetUltraModel`) through
-/// FluidAudio's v3 decoder, in Hex's own process. It hears its 25 languages without being told
-/// which, mixed within a sentence, so `languageIdentifier` only names the dictation language
-/// for the steps after it (formatting, lists, cleanup).
+/// Settings › Dictation › Model: Multilingual: Parakeet Ultra (`AsrModelVersion.ultra`) in Hex's
+/// own process, loaded from the shared App Group (`ParakeetUltraModel.directory`). It hears its
+/// 25 languages without being told which, mixed within a sentence, so `languageIdentifier` only
+/// names the dictation language for the steps after it (formatting, lists, cleanup).
 actor ParakeetUltraTranscriber: LocalTranscribing {
     enum TranscriberError: HexDescribedError {
         case notPrepared
@@ -28,7 +28,7 @@ actor ParakeetUltraTranscriber: LocalTranscribing {
         }
     }
 
-    static let name = "Parakeet Ultra"
+    static let name = DictationEngine.parakeetUltra.displayName
     /// After a load that ended Hex (`ParakeetLoadGuard`), beside Try again.
     nonisolated static var setAsideMessage: String {
         String(localized: "Hex closed while getting the multilingual model ready, likely short of memory.")
@@ -48,7 +48,7 @@ actor ParakeetUltraTranscriber: LocalTranscribing {
         available == 0 || available >= loadMemory
     }
 
-    nonisolated let displayName = ParakeetUltraTranscriber.name
+    nonisolated let engine: DictationEngine = .parakeetUltra
     let languageIdentifier: String
     private var manager: AsrManager?
 
@@ -75,7 +75,7 @@ actor ParakeetUltraTranscriber: LocalTranscribing {
 
     /// "632.2 MB", kept on one line.
     nonisolated static var downloadSize: String {
-        ByteCountFormatter.string(fromByteCount: ParakeetUltraModel.totalBytes, countStyle: .file)
+        ByteCountFormatter.string(fromByteCount: ParakeetUltraModel.expectedBytes, countStyle: .file)
             .replacingOccurrences(of: " ", with: "\u{00A0}")
     }
 
@@ -85,8 +85,8 @@ actor ParakeetUltraTranscriber: LocalTranscribing {
         ParakeetCompileRecord(key: compileRecordKey).isCurrent
     }
 
-    /// Loads the downloaded model; the download itself is `ParakeetUltraDownload`'s, beside
-    /// the engine Hex dictates with meanwhile.
+    /// Loads the downloaded model with FluidAudio's `.ultra` loader; the download itself is
+    /// `ParakeetUltraDownload`'s, beside the engine Hex dictates with meanwhile.
     func prepare(
         progressHandler: @escaping @Sendable (ModelPreparationProgress) -> Void
     ) async throws {
@@ -117,15 +117,21 @@ actor ParakeetUltraTranscriber: LocalTranscribing {
         var loaded = false
         defer { loads.end(loaded: loaded) }
         progress.update { $0.startLoading(at: Date.now.timeIntervalSinceReferenceDate) }
-        let models = try ParakeetUltraModel.load {
-            let now = Date.now.timeIntervalSinceReferenceDate
-            progress.update { $0.finishModel(at: now) }
-        }
+        let models = try await AsrModels.load(
+            from: ParakeetUltraModel.directory,
+            version: .ultra,
+            progressHandler: { event in
+                guard case .compiling(let name) = event.phase, name.isEmpty else { return }
+                let now = Date.now.timeIntervalSinceReferenceDate
+                progress.update { $0.finishModel(at: now) }
+            }
+        )
         let manager = AsrManager(config: .default)
         try await manager.loadModels(models)
         self.manager = manager
         loaded = true
         compiled.markCurrent()
+        SpeechModelStore.markComplete(ParakeetUltraModel.directory)
         progress.update { $0.finish() }
     }
 

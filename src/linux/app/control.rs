@@ -79,7 +79,7 @@ impl crate::control::host::Host for LinuxControl {
 
     fn capture(&self) -> std::result::Result<crate::control::CaptureSnapshot, ControlError> {
         if self.state()?.listener.running {
-            self.dictations.snapshot(|| {})
+            self.dictations.snapshot(crate::linux::dictation::wake)
         } else {
             Ok(Default::default())
         }
@@ -180,6 +180,12 @@ impl crate::control::host::Host for LinuxControl {
                 model: selection.model,
                 language: selection.language,
             })
+            .map_err(|error| ControlError::new("failed", format!("{error:#}")))
+    }
+
+    fn model_switch(&self) -> std::result::Result<(), ControlError> {
+        self.host
+            .request(HostRequest::SwapModel)
             .map_err(|error| ControlError::new("failed", format!("{error:#}")))
     }
 

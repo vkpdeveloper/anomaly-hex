@@ -4,6 +4,8 @@
 //! breath they can append one nobody said. Whisper in Turkish adds a thanks
 //! for watching, or the subtitle editor's credit (#1770), and in Russian it
 //! adds "Продолжение следует" or one of the subtitle community's credits.
+//! In Norwegian it credits the subtitler Nicolai Winther or AI-Media, or
+//! thanks the viewer for watching (#3883).
 //! Only a credit at the very end is removed; the same words anywhere else are
 //! kept. The thanks is a real sentence too, so a dictation that genuinely ends
 //! with it loses it.
@@ -29,6 +31,28 @@ const CREDITS: &[&str] = &[
     "Субтитры создавались сообществом Amara.org",
     "Редактор субтитров А.Семкин Корректор А.Егорова",
     "Редактор субтитров А.Синецкая Корректор А.Егорова",
+    "谢谢观看",
+    "謝謝觀看",
+    "感谢观看",
+    "感謝觀看",
+    "谢谢大家收看",
+    "謝謝大家收看",
+    "感谢收看",
+    "感謝收看",
+    "字幕由 Amara.org 社区提供",
+    "字幕由 Amara.org 社群提供",
+    "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目",
+    "請不吝點讚 訂閱 轉發 打賞支持明鏡與點點欄目",
+    "未完待续",
+    "未完待續",
+    "优优独播剧场",
+    "優優獨播劇場",
+    // The longer Norwegian credit comes first so its "Norsk" goes with it.
+    "Norsk teksting av Nicolai Winther",
+    "Teksting av Nicolai Winther",
+    "Tekstet av Nicolai Winther",
+    "Undertekster av AI-Media",
+    "Takk for at du så på",
 ];
 
 /// A combining mark such as the dot Turkish lowercasing leaves behind (`İ`
@@ -50,11 +74,19 @@ fn fold(text: &str) -> String {
 }
 
 /// Each run of letters or digits in `text`, folded, with its byte offset.
+/// Each Han character is its own token so spaceless Chinese credits match
+/// regardless of surrounding Chinese text or Pangu spacing.
 fn tokens(text: &str) -> Vec<(usize, String)> {
+    use crate::transcription::cjk_spacing::is_han;
     let mut out = Vec::new();
     let mut start = None;
     for (index, character) in text.char_indices() {
-        if character.is_alphanumeric() {
+        if is_han(character) {
+            if let Some(begin) = start.take() {
+                out.push((begin, fold(&text[begin..index])));
+            }
+            out.push((index, character.to_string()));
+        } else if character.is_alphanumeric() {
             start.get_or_insert(index);
         } else if is_combining(character) && start.is_some() {
             // A mark inside a word never splits the token, so the offsets of
@@ -102,7 +134,11 @@ pub(crate) fn strip(text: &str) -> Option<(String, usize)> {
         return None;
     }
     let kept = text[..tokens[end].0].trim_end_matches(|character: char| {
-        character.is_whitespace() || matches!(character, ',' | ';' | ':' | '-' | '–' | '—')
+        character.is_whitespace()
+            || matches!(
+                character,
+                ',' | ';' | ':' | '-' | '–' | '—' | '，' | '；' | '：' | '、'
+            )
     });
     Some((kept.to_string(), tokens.len() - end))
 }
@@ -111,9 +147,51 @@ fn tokens_of(text: &str) -> Vec<String> {
     tokens(text).into_iter().map(|(_, token)| token).collect()
 }
 
+/// Stock phrases Whisper invents for a near-silent clip with no speech in it
+/// (#3573): a breath or room noise left after the last pause decodes as
+/// "Thank you." or "Okay." With `auto` language the short clip is detected
+/// as English even when the dictation is not. Real speech says these too, so
+/// they are only dropped as the whole text of a piece the speech detector
+/// heard nothing in.
+const SILENCE_PHRASES: &[&str] = &[
+    "Thank you",
+    "Thank you very much",
+    "Thank you so much",
+    "Thank you for watching",
+    "Thanks for watching",
+    "Thanks",
+    "Okay",
+    "OK",
+    "Bye",
+    "Bye bye",
+    "You",
+];
+
+/// Whether `text` is nothing but one of the [`SILENCE_PHRASES`], matched on
+/// its letters and digits alone, case-insensitively.
+pub(crate) fn is_silence_phrase(text: &str) -> bool {
+    let tokens = tokens_of(text);
+    if tokens.is_empty() {
+        return false;
+    }
+    SILENCE_PHRASES
+        .iter()
+        .any(|phrase| tokens_of(phrase) == tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silence_phrases_match_only_as_the_whole_text() {
+        assert!(is_silence_phrase(" Thank you."));
+        assert!(is_silence_phrase("Okay."));
+        assert!(is_silence_phrase("thanks for watching!"));
+        assert!(!is_silence_phrase(""));
+        assert!(!is_silence_phrase("Okay, let's go."));
+        assert!(!is_silence_phrase("Toplantı yarın. Thank you."));
+    }
 
     #[test]
     fn a_trailing_subtitle_credit_is_removed() {
@@ -129,6 +207,27 @@ mod tests {
             strip("Merci. Sous-titres réalisés par la communauté d'Amara.org"),
             Some(("Merci.".into(), 9))
         );
+    }
+
+    #[test]
+    fn chinese_subtitle_credits_are_removed_at_the_end_only() {
+        assert_eq!(
+            strip("会议改到明天。谢谢观看。"),
+            Some(("会议改到明天。".into(), 4))
+        );
+        assert_eq!(
+            strip("先把 PR 合并，字幕由Amara.org社区提供"),
+            Some(("先把 PR 合并".into(), 9))
+        );
+        assert_eq!(
+            strip("先把 PR 合并。字幕由 Amara.org 社区提供。"),
+            Some(("先把 PR 合并。".into(), 9))
+        );
+        assert_eq!(
+            strip("請不吝點讚 訂閱 轉發 打賞支持明鏡與點點欄目"),
+            Some((String::new(), 20))
+        );
+        assert_eq!(strip("谢谢观看我们的产品演示。"), None);
     }
 
     #[test]
@@ -226,6 +325,34 @@ mod tests {
             None
         );
         assert_eq!(strip("Субтитры сделал DimaTorzok для этого видео."), None);
+    }
+
+    #[test]
+    fn a_norwegian_subtitle_credit_is_removed() {
+        assert_eq!(
+            strip("Møtet er flyttet. Teksting av Nicolai Winther"),
+            Some(("Møtet er flyttet.".into(), 4))
+        );
+        assert_eq!(
+            strip("Møtet er flyttet. Norsk teksting av Nicolai Winther."),
+            Some(("Møtet er flyttet.".into(), 5))
+        );
+        assert_eq!(
+            strip("Møtet er flyttet, tekstet av nicolai winther"),
+            Some(("Møtet er flyttet".into(), 4))
+        );
+        assert_eq!(
+            strip("Møtet er flyttet. Undertekster av AI-Media"),
+            Some(("Møtet er flyttet.".into(), 4))
+        );
+        assert_eq!(
+            strip("Møtet er flyttet. TAKK FOR AT DU SÅ PÅ!"),
+            Some(("Møtet er flyttet.".into(), 6))
+        );
+        assert_eq!(
+            strip("Teksting av Nicolai Winther er ikke noe jeg sa."),
+            None
+        );
     }
 
     #[test]

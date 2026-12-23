@@ -1,10 +1,14 @@
 //! Number formatting that follows the interface language: its decimal
 //! separator and its thousands separator.
 
-use super::{FRENCH_COLUMN, PORTUGUESE_COLUMN, RUSSIAN_COLUMN, column_for_code, current};
+use super::{
+    DUTCH_COLUMN, FRENCH_COLUMN, HUNGARIAN_COLUMN, ITALIAN_COLUMN, PORTUGUESE_COLUMN,
+    RUSSIAN_COLUMN, TURKISH_COLUMN, column_for_code, current,
+};
 
 /// Whether the active language writes a decimal fraction with a comma:
-/// German, Spanish, French, Polish, Portuguese, Russian, and Ukrainian.
+/// German, Spanish, French, Hungarian, Italian, Dutch, Polish, Portuguese,
+/// Russian, Turkish, and Ukrainian.
 pub(crate) fn decimal_comma() -> bool {
     let column = current();
     column == column_for_code("de")
@@ -12,14 +16,18 @@ pub(crate) fn decimal_comma() -> bool {
         || column == column_for_code("pl")
         || column == column_for_code("uk")
         || column == FRENCH_COLUMN
+        || column == HUNGARIAN_COLUMN
         || column == PORTUGUESE_COLUMN
         || column == RUSSIAN_COLUMN
+        || column == TURKISH_COLUMN
+        || column == ITALIAN_COLUMN
+        || column == DUTCH_COLUMN
 }
 
 /// A count with its thousands grouped for the active language: `1,284` in
-/// English and Chinese or Japanese, `1.284` in German, Spanish, and
-/// Portuguese, and `1 284` with a narrow no-break space in French, Polish,
-/// Russian, and Ukrainian.
+/// English and Chinese or Japanese, `1.284` in German, Spanish, Italian,
+/// Dutch, Portuguese, and Turkish, and `1 284` with a narrow no-break space in French,
+/// Hungarian, Polish, Russian, and Ukrainian.
 pub(crate) fn grouped(value: u64) -> String {
     let separator = thousands_separator();
     let digits = value.to_string();
@@ -38,11 +46,15 @@ fn thousands_separator() -> &'static str {
     if column == column_for_code("de")
         || column == column_for_code("es")
         || column == PORTUGUESE_COLUMN
+        || column == TURKISH_COLUMN
+        || column == ITALIAN_COLUMN
+        || column == DUTCH_COLUMN
     {
         "."
     } else if column == column_for_code("pl")
         || column == column_for_code("uk")
         || column == FRENCH_COLUMN
+        || column == HUNGARIAN_COLUMN
         || column == RUSSIAN_COLUMN
     {
         "\u{202f}"
@@ -70,8 +82,12 @@ mod tests {
             ("de", true),
             ("es", true),
             ("fr", true),
+            ("hu", true),
             ("pl", true),
             ("pt", true),
+            ("tr", true),
+            ("it", true),
+            ("nl", true),
             ("ru", true),
             ("uk", true),
             ("en", false),
@@ -93,7 +109,11 @@ mod tests {
             ("de", "1.284"),
             ("es", "1.284"),
             ("pt", "1.284"),
+            ("tr", "1.284"),
+            ("it", "1.284"),
+            ("nl", "1.284"),
             ("fr", "1\u{202f}284"),
+            ("hu", "1\u{202f}284"),
             ("pl", "1\u{202f}284"),
             ("ru", "1\u{202f}284"),
             ("uk", "1\u{202f}284"),

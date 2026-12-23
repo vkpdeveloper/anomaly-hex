@@ -1,4 +1,5 @@
 import CoreGraphics
+import SwiftUI
 import Translation
 import UIKit
 import XCTest
@@ -190,6 +191,31 @@ final class TranslationPasteSwitchTests: XCTestCase {
         XCTAssertFalse(labels(in: menu).contains("Translation language"))
     }
 
+    /// The menu's last row is Open Hex, set apart by a line below the translation rows, with no
+    /// checkmark or chevron; only a tap on it reports, and without a handler it isn't there.
+    func testTheHexKeyMenuEndsWithOpenHex() {
+        let menu = HexStyleMenuView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        menu.languageChoices = ["es-ES", "en-US"]
+        menu.translationTarget = "en"
+        menu.translationTargets = ["en", "ja"]
+        XCTAssertFalse(labels(in: menu).contains("Open Hex"), "no handler, no row")
+
+        var opened = 0
+        menu.onOpenHex = { opened += 1 }
+        XCTAssertEqual(labels(in: menu).last, "Open Hex", "below Translation language")
+        XCTAssertEqual(opened, 0, "showing it opens nothing")
+        let row = controls(in: menu).last
+        XCTAssertEqual(row?.accessibilityTraits, .button)
+        row?.sendActions(for: .touchUpInside)
+        XCTAssertEqual(opened, 1)
+
+        menu.show(page: .languages)
+        XCTAssertFalse(labels(in: menu).contains("Open Hex"), "only on the first page")
+        menu.show(page: .styles)
+        menu.translationTarget = nil
+        XCTAssertEqual(labels(in: menu).suffix(2), ["Language, Automatic", "Open Hex"][...], "after the language row without translation")
+    }
+
     func testTheSwitchIsSettingsSwitch() {
         let settings = DictationTranslationSettings(defaults: defaults)
         XCTAssertFalse(settings.isEnabled, "off by default")
@@ -217,6 +243,55 @@ final class TranslationPasteSwitchTests: XCTestCase {
             ["en", "es", "zh", "fr", "de", "ja"],
             "an English-only iPhone still gets languages to pick, before Apple's list arrives too"
         )
+    }
+
+    /// Settings checks and downloads the pair the keyboard translates, from the language the
+    /// keyboard speaks. Hex set to English on a Chinese iPhone writes its own Automatic pick
+    /// (English), which the keyboard, following the iPhone, doesn't use.
+    func testSettingsChecksTheLanguageTheKeyboardSpeaks() {
+        let languages = LanguageSettings(defaults: defaults)
+        let settings = DictationTranslationSettings(defaults: defaults)
+        let chineseIPhone = ["zh-Hans-CN", "en-US"]
+
+        XCTAssertNil(
+            settings.keyboardSpokenLanguage(languages: languages, iPhoneLanguages: chineseIPhone),
+            "before Hex has listed Apple's languages or the keyboard has dictated: unknown, never a guess"
+        )
+
+        languages.supportedDictationLanguages = ["en-US", "ja-JP", "zh-TW", "zh-CN"]
+        languages.automaticDictationLanguage = "en-US"
+        XCTAssertEqual(
+            settings.keyboardSpokenLanguage(languages: languages, iPhoneLanguages: chineseIPhone),
+            "zh-CN",
+            "before the keyboard's first dictation: the iPhone's first language Hex dictates, as the keyboard's Automatic picks"
+        )
+        XCTAssertEqual(
+            settings.keyboardSpokenLanguage(languages: languages, iPhoneLanguages: ["ga-IE"]),
+            "en-US",
+            "an iPhone in a language Hex doesn't dictate: US English, the keyboard's last resort"
+        )
+
+        settings.noteKeyboardDictation(in: "zh-TW", languages: languages, at: Date(timeIntervalSince1970: 100))
+        XCTAssertEqual(settings.keyboardSpokenLanguage(languages: languages, iPhoneLanguages: chineseIPhone), "zh-TW")
+        XCTAssertEqual(
+            Set(defaults.dictionary(forKey: "experiments.translateDictation.keyboardAutomaticLanguage")?.keys.map { $0 } ?? []),
+            ["language", "at"],
+            "only the language and when: nothing that says what was said"
+        )
+
+        languages.dictationLanguage = "ja-JP"
+        settings.noteKeyboardDictation(in: "ja-JP", languages: languages)
+        XCTAssertEqual(settings.keyboardSpokenLanguage(languages: languages, iPhoneLanguages: chineseIPhone), "ja-JP")
+        XCTAssertEqual(settings.keyboardAutomaticLanguage?.language, "zh-TW", "kept only while the keyboard is on Automatic")
+    }
+
+    /// Apple's download sheet comes only after the person turned translation on or picked a
+    /// target, and only for a pair whose packs aren't on the iPhone; opening Settings never shows it.
+    func testOnlyThePersonsChoiceAsksForTheDownload() {
+        XCTAssertTrue(DictationTranslationSettings.asksToDownload(.supported, afterPersonActed: true))
+        XCTAssertFalse(DictationTranslationSettings.asksToDownload(.supported, afterPersonActed: false), "the page appearing")
+        XCTAssertFalse(DictationTranslationSettings.asksToDownload(.installed, afterPersonActed: true))
+        XCTAssertFalse(DictationTranslationSettings.asksToDownload(.unsupported, afterPersonActed: true))
     }
 
     func testTheHexKeyWearsTheTargetWhileTranslating() {
@@ -386,6 +461,63 @@ final class TranslationPasteSwitchTests: XCTestCase {
         XCTAssertFalse(visibleLabels(in: strip).contains("Couldn't translate, pasted as spoken"))
     }
 
+    /// Paste alone takes a tap anywhere on the bar, top to bottom and up to the Hex key's cell,
+    /// which keeps its own; beside Code from Messages, Code alone, and the words, every chip and
+    /// word keeps its own touch area.
+    @MainActor
+    func testPasteTakesTheWholeBar() throws {
+        let view = FullKeyboardView(model: KeyboardViewModel(), target: FixtureTextTarget(text: ""))
+        view.frame = CGRect(x: 0, y: 0, width: 402, height: 262)
+        view.layoutIfNeeded()
+        let strip = view.stripView
+        let hex = view.hexKey.frame
+        XCTAssertTrue(view.hexKey.inStrip)
+        func show(_ clipboard: KeyboardClipboardOffer?, _ words: [KeyboardSuggestion] = []) {
+            strip.update(suggestions: words, showsUndo: false, statusText: nil, clipboard: clipboard)
+            strip.layoutIfNeeded()
+        }
+        func chip(_ title: String) throws -> UIButton {
+            try XCTUnwrap(visibleControls(in: strip).first { $0.configuration?.title == title }, title)
+        }
+        // Every point of the bar up to the strip's edge (leaving the 4 pt dead buffer before Hex).
+        let barPoints = stride(from: 0.5, to: strip.frame.maxX, by: 6).flatMap { x in
+            stride(from: 0.5, to: strip.frame.maxY, by: 4).map { CGPoint(x: x, y: $0) }
+        }.filter { !view.plane.point(inside: view.convert($0, to: view.plane), with: nil) }
+        XCTAssertGreaterThan(barPoints.count, 200)
+        XCTAssertEqual(hex.minX - strip.frame.maxX, 4, accuracy: 0.001, "4 pt dead buffer between strip and Hex")
+
+        show(.paste)
+        let paste = try chip("Paste")
+        for point in barPoints { XCTAssertTrue(view.hitTest(point, with: nil) === paste, "\(point)") }
+        XCTAssertTrue(view.hitTest(CGPoint(x: strip.frame.maxX - 0.5, y: strip.frame.midY), with: nil) === paste)
+        let deadZone = CGPoint(x: (strip.frame.maxX + hex.minX) / 2, y: strip.frame.midY)
+        XCTAssertFalse(view.hitTest(deadZone, with: nil) === paste, "dead zone near Hex never pastes")
+        XCTAssertFalse(view.hitTest(deadZone, with: nil) === view.hexKey, "dead zone near words never dictates")
+        XCTAssertTrue(view.hitTest(CGPoint(x: hex.minX + 0.5, y: strip.frame.midY), with: nil) === view.hexKey)
+        XCTAssertTrue(view.hitTest(CGPoint(x: hex.midX, y: strip.frame.midY), with: nil) === view.hexKey)
+        XCTAssertEqual(visibleControls(in: strip).map(\.configuration?.title), ["Paste"], "one Paste for VoiceOver, at the chip")
+
+        show(.dictation)
+        let dictation = try chip("Paste dictation")
+        for point in barPoints { XCTAssertTrue(view.hitTest(point, with: nil) === dictation, "\(point)") }
+
+        show(.code(canPaste: true))
+        let pasteCode = try chip("Paste"), code = try chip("Code from Messages")
+        for point in barPoints {
+            let hit = view.hitTest(point, with: nil)
+            let inPaste = pasteCode.point(inside: view.convert(point, to: pasteCode), with: nil)
+            let inCode = code.bounds.contains(view.convert(point, to: code))
+            XCTAssertTrue(inPaste ? hit === pasteCode : inCode ? hit === code : !(hit is UIButton), "two chips keep their own: \(point)")
+        }
+
+        show(.code(canPaste: false))
+        let codeAlone = try chip("Code from Messages")
+        XCTAssertFalse(view.hitTest(CGPoint(x: 2, y: strip.frame.midY), with: nil) === codeAlone, "Code alone keeps its chip's own area")
+
+        show(.paste, ["one", "two", "three"].map { KeyboardSuggestion(displayText: $0, replacement: $0, kind: .secondary) })
+        for point in barPoints { XCTAssertFalse(view.hitTest(point, with: nil) is UIButton, "words, not Paste: \(point)") }
+    }
+
     /// Undo dictation still takes the dictation back after the cursor moves within it, before it
     /// or after it, and the cursor stays in the text you moved it to. Where it can't tell the
     /// dictation from other text it goes, and deletes nothing.
@@ -449,6 +581,49 @@ final class TranslationPasteSwitchTests: XCTestCase {
         XCTAssertEqual(sentence.plan(before: "See you ", after: "at ten.", selected: nil), DictationUndo.Plan(toEnd: 7, delete: 16, back: 0))
         XCTAssertNil(sentence.plan(before: "you ", after: "at ten.", selected: nil))
         XCTAssertNil(sentence.plan(before: "Ok. See you ", after: "at ten.", selected: nil))
+    }
+
+    @MainActor
+    func testRecordingBarButtonsMeet44PointHitTargetsWithNeutralGap() throws {
+        for onLeft in [false, true] {
+            let panel = HexKeyRecordingPanel(loudness: { -62 })
+            defer { panel.tearDown() }
+            panel.metrics = KeyboardMetrics.for(.portrait)
+            panel.hexOnLeading = onLeft
+            panel.frame = CGRect(x: 0, y: 0, width: 402, height: 44)
+            panel.layoutIfNeeded()
+            let done = try XCTUnwrap(controls(in: panel).first { $0.accessibilityLabel == "Done" })
+            let cancel = try XCTUnwrap(controls(in: panel).first { $0.accessibilityLabel == "Cancel dictation" })
+            XCTAssertEqual(done.bounds.size, CGSize(width: 38, height: 38), "visual circle stays 38 × 38")
+            XCTAssertEqual(cancel.bounds.size, CGSize(width: 38, height: 38), "visual circle stays 38 × 38")
+
+            for (name, button) in [("done", done), ("cancel", cancel)] {
+                let hitXs = stride(from: 0.25, to: 402, by: 0.5).filter { panel.hitTest(CGPoint(x: $0, y: 22), with: nil) === button }
+                let hitYs = stride(from: 0.25, to: 44, by: 0.5).filter { panel.hitTest(CGPoint(x: button.center.x, y: $0), with: nil) === button }
+                let width = (hitXs.last ?? 0) - (hitXs.first ?? 0) + 0.5
+                let height = (hitYs.last ?? 0) - (hitYs.first ?? 0) + 0.5
+                XCTAssertGreaterThanOrEqual(width, 44, "\(name) width onLeft=\(onLeft)")
+                XCTAssertEqual(height, 44, accuracy: 0.6, "\(name) height onLeft=\(onLeft)")
+            }
+            let gapMidX = (done.center.x + cancel.center.x) / 2
+            let gapHit = panel.hitTest(CGPoint(x: gapMidX, y: 22), with: nil)
+            XCTAssertFalse(gapHit === done, "2 pt neutral gap stays neutral")
+            XCTAssertFalse(gapHit === cancel, "2 pt neutral gap stays neutral")
+        }
+    }
+
+    @MainActor
+    func testDictationBarPreserves146HeightAndTopLeftHexMarkHitTarget() throws {
+        let model = KeyboardViewModel()
+        var dictates = 0
+        model.onLocalDictateTap = { dictates += 1 }
+        model.hasFullAccess = true
+        let host = UIHostingController(rootView: KeyboardSurfaceView(model: model, defersDotScopeUntilActive: true))
+        host.view.frame = CGRect(x: 0, y: 0, width: 402, height: 146)
+        host.view.layoutIfNeeded()
+        let fitted = host.sizeThatFits(in: CGSize(width: 402, height: UIView.layoutFittingCompressedSize.height))
+        XCTAssertEqual(fitted.height, 146, accuracy: 0.5, "voice-only dictation bar preserves 146 pt height")
+        XCTAssertEqual(dictates, 0, "mounting and layout never arm or start dictation")
     }
 
     private func visibleControls(in view: UIView) -> [UIButton] {

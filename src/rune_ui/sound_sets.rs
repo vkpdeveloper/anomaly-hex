@@ -1,7 +1,8 @@
 //! Sounds: a sheet from General's Sounds row. The volume every sound plays
 //! at sits on top, and its left end turns the sounds off. Below it each set
 //! has its name, what it sounds like and a play button, and a check marks
-//! the chosen one; picking one is the setting, and plays it.
+//! the chosen one; picking one is the setting, and plays it. Rise and fall
+//! is listed only with Labs › Rise and fall sounds on.
 //!
 //! Any playback stops the one before it, and closing the sheet stops it.
 
@@ -10,25 +11,25 @@ use std::time::Duration;
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::{ControlSize, IconButton, IconButtonVariant};
 
-use super::Ui;
-use super::controls::{ButtonKind, Paint, button, modal_scrim_transition, modal_transition};
+use super::controls::{
+    ButtonKind, METRICS, ModalWidth, Paint, button, modal_panel, modal_scroll_body, modal_sheet,
+};
 use super::lists::{inline_slider, list_row, source_list};
 use super::settings::sound_volume;
+use super::{Modal, Ui};
 use crate::desktop::i18n::tr;
 use crate::feedback::{self, Audition, SoundSet};
+use crate::labs::Feature;
 
-const MODAL_WIDTH: f32 = 460.0;
-const PADDING: f32 = 18.0;
-/// A set row's text inset, bled into the panel's padding so the check and
+/// A set row's text inset, offset from the text rail so the check and
 /// the volume's label share the title's edge.
 const ROW_BLEED: f32 = 10.0;
 const SLIDER_WIDTH: f32 = 200.0;
 /// The column the chosen set's check sits in.
-const CHECK_WIDTH: f32 = 16.0;
+const CHECK_WIDTH: f32 = METRICS.icon;
 
 #[derive(Default)]
 pub(super) struct SoundSets {
-    pub(super) open: bool,
     /// The set whose dictation plays.
     playing: Option<SoundSet>,
     /// The poll clock when it started.
@@ -50,23 +51,21 @@ impl SoundSets {
 /// Opens the sheet over General, alone: it ends a shortcut recording and
 /// closes the model picker, the shortcut explainer and any menu.
 pub(super) fn open(ui: &mut Ui) {
-    super::settings::cancel_capture(ui);
-    super::picker::close(ui);
-    super::explainer::close(ui);
-    super::vocabulary::close(ui);
-    ui.open = None;
-    ui.sound_sets.open = true;
+    ui.open_modal(Modal::SoundSets);
     ui.sound_sets.playing = None;
     ui.sound_sets.volume_drag = None;
 }
 
 /// Closes the sheet, stopping whatever it plays.
 pub(super) fn close(ui: &mut Ui) {
+    ui.close_modal_if(Modal::SoundSets);
+}
+
+pub(super) fn on_close(ui: &mut Ui) {
     if ui.sound_sets.playing.take().is_some() && ui.live() {
         feedback::stop_audition();
     }
     ui.sound_sets.volume_drag = None;
-    ui.sound_sets.open = false;
 }
 
 /// Opens the sheet, held while `playing` plays when given.
@@ -130,8 +129,11 @@ fn set_volume(ui: &mut Ui, value: f32, done: bool) {
 /// Ends the play button's Stop once the dictation has played. True when it
 /// ended.
 pub(super) fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
+    if !ui.is_modal(Modal::SoundSets) {
+        return false;
+    }
     let sheet = &mut ui.sound_sets;
-    if !sheet.open || sheet.held || sheet.playing.is_none() {
+    if sheet.held || sheet.playing.is_none() {
         return false;
     }
     let start = *sheet.start.get_or_insert(clock);
@@ -149,23 +151,20 @@ fn set_key(set: SoundSet) -> String {
     format!("set-{set:?}").to_lowercase()
 }
 
-pub(super) fn modal(ui: &Ui, p: Paint) -> Option<[El; 2]> {
-    if !ui.sound_sets.open {
-        return None;
-    }
-    let c = &p.k.c;
+pub(super) fn modal(ui: &Ui, p: Paint) -> [El; 2] {
     let volume = ui
         .sound_sets
         .volume_drag
         .unwrap_or_else(|| sound_volume(&ui.settings));
     let volume_row = row()
         .key("volume")
+        .px(METRICS.row_px)
         .gap(12.0)
         .center_y()
         .child(
             text(tr("Sound volume"))
                 .key("label")
-                .font(p.k.ty.ui_medium)
+                .font(p.strong())
                 .color(p.text())
                 .grow(1.0)
                 .shrink()
@@ -186,76 +185,48 @@ pub(super) fn modal(ui: &Ui, p: Paint) -> Option<[El; 2]> {
             SLIDER_WIDTH,
             set_volume,
         ));
-    let saved = ui.settings.sound_theme;
+    let rise_and_fall = Feature::RiseAndFallSounds.on(&ui.settings);
+    // The check marks the set that plays: Classic keys while a saved Rise
+    // and fall waits for its lab.
+    let saved = ui.settings.sound_theme.playing(rise_and_fall);
     let playing = ui.sound_sets.playing;
-    let sets =
-        source_list(col().key("sets").gap(2.0)).children(SoundSet::ALL.into_iter().map(|set| {
-            list_row(
-                p,
-                &set_key(set),
-                Some(check(p, set == saved)),
-                tr(set.name()),
-                vec![play_button(p, set, playing == Some(set))],
-                tr(set.character()),
-                set == saved,
-                move |ui: &mut Ui| choose(ui, set),
-            )
-        }));
-    let footer = row().key("footer").justify_end().child(
-        button(
+    let listed = SoundSet::ALL
+        .into_iter()
+        .filter(|set| set.available(rise_and_fall));
+    let sets = source_list(col().key("sets").gap(2.0)).children(listed.map(|set| {
+        list_row(
             p,
-            "close-sound-sets",
-            tr("Done"),
-            ButtonKind::Secondary,
-            |ui: &mut Ui, _| close(ui),
+            &set_key(set),
+            Some(check(p, set == saved)),
+            tr(set.name()),
+            vec![play_button(p, set, playing == Some(set))],
+            tr(set.character()),
+            set == saved,
+            move |ui: &mut Ui| choose(ui, set),
         )
-        .default_button(),
+    }));
+    let panel = modal_panel(
+        p,
+        "sound-sets",
+        tr("Sounds"),
+        ModalWidth::Narrow,
+        vec![modal_scroll_body(
+            p,
+            "sound-sets-body",
+            vec![volume_row, sets.mx(METRICS.row_px - ROW_BLEED)],
+        )],
+        vec![
+            button(
+                p,
+                "close-sound-sets",
+                tr("Done"),
+                ButtonKind::Secondary,
+                |ui: &mut Ui, _| close(ui),
+            )
+            .default_button(),
+        ],
     );
-    let mut panel = col()
-        .key("sound-sets")
-        .role("dialog")
-        .label(tr("Sounds"))
-        .w(MODAL_WIDTH)
-        .pt(PADDING)
-        .px(PADDING)
-        .pb(14.0)
-        .gap(14.0)
-        .radius(p.k.radius.xl)
-        .fill(c.bg_base)
-        .border(p.hair, c.border_weak)
-        // Presses inside the panel stay inside.
-        .on_press(|_: &mut Ui| {})
-        .child(
-            text(tr("Sounds"))
-                .key("title")
-                .font(p.k.ty.body_medium)
-                .color(p.text()),
-        )
-        .child(volume_row)
-        .child(sets.mx(-ROW_BLEED))
-        .child(footer);
-    for shadow in &p.k.elevation.overlay {
-        panel = panel.box_shadow(*shadow);
-    }
-    let layer = |key: &str| {
-        el().key(key)
-            .role("none")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-    };
-    Some([
-        layer("sound-sets-scrim")
-            .fill(c.scrim)
-            .on_press(close)
-            .transition(modal_scrim_transition(p)),
-        layer("sound-sets-layer")
-            .center()
-            .transition(modal_transition(p))
-            // Keys stay inside, Escape or a press outside closes, and focus
-            // returns to the row's button that opened it.
-            .child(panel.modal(true, close)),
-    ])
+    modal_sheet(p, "sound-sets", panel, close)
 }
 
 /// The chosen set's check, or the empty column that keeps every name on

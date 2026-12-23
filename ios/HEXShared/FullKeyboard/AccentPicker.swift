@@ -4,6 +4,8 @@ import UIKit
 /// (`KeyboardLanguage.letterHolds(on:)`),
 /// else the 123 and #+= pages' list, the system English keyboard's observed long-press options
 /// (iOS 27.2 simulator) unless the language's differ (`KeyboardLanguage.symbolHolds`).
+/// With `periodPunctuation` (Settings › Labs › Punctuation on the period key) a held period
+/// also offers `?` and `!`, as SwiftKey's does.
 nonisolated enum AccentCatalog {
     private static let symbols: [String: [String]] = [
         "0": ["0", "°"],
@@ -20,22 +22,49 @@ nonisolated enum AccentCatalog {
         "=": ["=", "≠", "≈"],
     ]
 
-    /// The options for a held key, base first; nil when it holds nothing.
+    /// The options for a held key, base first; nil when it holds nothing. `periodPunctuation`
+    /// adds the lab's `?` and `!` after the period's own options, where the key doesn't
+    /// already hold them (Spanish's `!` and `?` keys hold ¡ and ¿).
     static func options(
         for base: String,
         uppercase: Bool,
         language: KeyboardLanguage = .english,
-        letters: KeyboardLetterLayout? = nil
+        letters: KeyboardLetterLayout? = nil,
+        periodPunctuation: Bool = false
     ) -> [String]? {
         let key = base.lowercased()
         guard var list = language.letterHolds(on: language.offered(letters))[key] ?? language.symbolHolds[key] ?? symbols[key] else {
             return nil
+        }
+        if periodPunctuation, key == ".", !list.contains("?") {
+            list.append(contentsOf: ["!", "?"])
         }
         if uppercase, language == .greek {
             list.removeAll(where: greekWithoutCapitals.contains)
         }
         guard list.count > 1 else { return nil }
         return uppercase ? list.map(upper) : list
+    }
+
+    /// Settings › Labs › Quick accents: the accent a held letter picks first, the
+    /// language's most-used one where it has a table for it (`quickAccentPrimaries`, Spanish
+    /// "o" → "ó"), else the first variant after the key's own in its list (German "a" → "à").
+    /// Capitals use the callout's own mapping, and a preferred accent the key doesn't hold falls
+    /// back the same way. Nil when the key holds nothing else.
+    static func primaryVariant(
+        for base: String,
+        uppercase: Bool,
+        language: KeyboardLanguage = .english,
+        letters: KeyboardLetterLayout? = nil
+    ) -> String? {
+        guard let options = options(for: base, uppercase: uppercase, language: language, letters: letters) else {
+            return nil
+        }
+        if let preferred = language.quickAccentPrimaries[base.lowercased()] {
+            let shown = uppercase ? upper(preferred) : preferred
+            if options.contains(shown) { return shown }
+        }
+        return options.dropFirst().first
     }
 
     /// Greek capitals: ς is Σ itself and ΐ ΰ have no capital of their own, so the system
@@ -119,12 +148,22 @@ nonisolated enum AccentCatalog {
         "d": "d ď", "l": "ĺ ľ ł l", "y": "y ý ÿ", "c": "c č ç ć", "n": "ń ñ ň n", "\u{02C7}": "\u{02C7} \u{02DA}",
     ]) { _, czech in czech }
 
+    /// The Swedish keyboard's (iOS 27.2 simulator), one row each; its held $ offers kr second,
+    /// and every other symbol's is English's.
+    private static let swedishOrder: [String: String] = englishOrder.filter { $0.key.first?.isLetter != true }.merging([
+        "e": "ê ë e é è ē ẽ ė ę ǝ ẹ", "t": "t ŧ ț ṱ ṯ þ", "y": "ẏ ȳ ŷ ý y ÿ ỳ ỹ ẙ ɏ", "u": "ụ ū û ú u ü ù ũ ů",
+        "i": "i ï í ì î ĩ ī ị", "o": "ő ọ ȯ ø ō ô ó œ o ò õ", "a": "a á à â ã ā ạ æ", "s": "s ß ś š ŝ ṣ ș",
+        "d": "d đ ð ḓ ď", "g": "g ǥ ǧ ģ", "k": "k ǩ ḵ ķ", "l": "l ł", "ö": "ø ö", "ä": "ä æ", "z": "z ž ʒ ǯ",
+        "c": "c ç č ĉ", "n": "ŋ ṉ ṋ ň ñ n", "$": "$ kr ¢ € £ ¥ ₩ ₽",
+    ]) { _, swedish in swedish }
+
     private static func displayOrder(for language: KeyboardLanguage) -> [String: String] {
         switch language {
         case .english: englishOrder
         case .spanish: spanishOrder
         case .greek: greekOrder
         case .czech: czechOrder
+        case .swedish: swedishOrder
         default: [:]
         }
     }
@@ -135,11 +174,15 @@ nonisolated enum AccentCatalog {
         for base: String,
         uppercase: Bool,
         language: KeyboardLanguage = .english,
-        letters: KeyboardLetterLayout? = nil
+        letters: KeyboardLetterLayout? = nil,
+        periodPunctuation: Bool = false
     ) -> AccentArrangement? {
         let key = base.lowercased()
         guard let order = displayOrder(for: language)[key],
-              let options = options(for: key, uppercase: false, language: language, letters: letters) else { return nil }
+              let options = options(
+                  for: key, uppercase: false, language: language, letters: letters,
+                  periodPunctuation: periodPunctuation
+              ) else { return nil }
         var rows = order.split(separator: "|").map { $0.split(separator: " ").map(String.init) }
         let all = rows.flatMap { $0 }
         guard all.count == options.count, Set(all) == Set(options) else { return nil }
@@ -386,7 +429,9 @@ final class AccentCalloutView: UIView {
         context.setFillColor(palette.bubbleFill.cgColor)
         context.fillPath()
         context.restoreGState()
-        if palette.isDark {
+        // The system cutout's lightening gradient only makes sense on the system look;
+        // a theme paints its own flat bubble.
+        if palette.theme == .automatic, palette.isDark {
             // Apple's dark callout lightens toward its bottom, as its key pop-up does.
             context.saveGState()
             context.addPath(pill.cgPath)
@@ -416,7 +461,7 @@ final class AccentCalloutView: UIView {
                 context.fillPath()
                 context.restoreGState()
             }
-            let attributes: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: palette.textBase]
+            let attributes: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: palette.keyText]
             let size = (option as NSString).size(withAttributes: attributes)
             (option as NSString).draw(
                 at: CGPoint(x: cell.midX - size.width / 2, y: cell.midY - size.height / 2),

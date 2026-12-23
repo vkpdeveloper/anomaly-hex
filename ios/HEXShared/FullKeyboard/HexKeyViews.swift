@@ -1,7 +1,8 @@
 import UIKit
 
 /// The Hex key right of space. Warm session: an orange core, and a hold records here.
-/// Otherwise the mark is faded with ↗, and a hold leaves for Hex to start one.
+/// Otherwise the plain mark: the keyboard dictates itself, says why it can't with Open Hex
+/// (iOS 26 and later), or before iOS 26 opens Hex to record.
 /// A tap dictates, a hold dictates until released (push to talk), and sliding opens the
 /// style menu (`HexKeyGesture`).
 @MainActor
@@ -10,6 +11,8 @@ final class HexKeyControl: UIControl {
     /// Sits in the suggestion strip instead of the bottom row (prototype).
     var inStrip = false { didSet { if inStrip != oldValue { setNeedsDisplay() } } }
     var isWarm = false { didSet { if isWarm != oldValue { setNeedsDisplay(); updateAccessibility() } } }
+    /// A tap opens Hex to record there (before iOS 26, where the keyboard can't dictate itself).
+    var opensHexToDictate = false { didSet { if opensHexToDictate != oldValue { updateAccessibility() } } }
     /// Dictations paste translated into this target (BCP 47): the key wears its code ("EN")
     /// in the corner, so a dictation never comes out in another language by surprise.
     var translatingTo: String? { didSet { if translatingTo != oldValue { setNeedsDisplay(); updateAccessibility() } } }
@@ -32,6 +35,8 @@ final class HexKeyControl: UIControl {
     var onMenuOpen: ((CGPoint) -> Void)?
     var onMenuDrag: ((CGPoint) -> Void)?
     var onMenuRelease: ((CGPoint) -> Void)?
+    /// Yields a new touch in the strip's bottom rim to row 1 while actively typing.
+    var yieldsTouch: ((CGPoint) -> Bool)?
 
     private var gesture = HexKeyGesture()
     private var holdWork: DispatchWorkItem?
@@ -61,7 +66,7 @@ final class HexKeyControl: UIControl {
     }
 
     private func updateAccessibility() {
-        let label = isWarm ? "Dictate with Hex" : "Open Hex to dictate"
+        let label = opensHexToDictate ? "Open Hex to dictate" : "Dictate with Hex"
         accessibilityLabel = translatingTo.map { "\(label), \(TranslationPasteChoice.translatingLabel(target: $0))" } ?? label
         accessibilityHint = "Tap to dictate, hold to talk, slide for styles"
     }
@@ -69,6 +74,21 @@ final class HexKeyControl: UIControl {
     override func accessibilityActivate() -> Bool {
         onHold?()
         return true
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard super.point(inside: point, with: event) else { return false }
+        if !isTracking, yieldsTouch?(point) == true { return false }
+        return true
+    }
+
+    /// Drawn mark size: 30 pt in Apple's 34 pt strip capsule, 25–26 pt on docked iPad keycaps,
+    /// and 22 pt on 42–45 pt phone keycaps.
+    nonisolated static func markSize(inStrip: Bool, room: CGFloat) -> CGFloat {
+        if inStrip {
+            return min(30, min(room, max(room * 0.85, room - 4)))
+        }
+        return room >= 50 ? min(26, max(25, room * 0.44)) : min(22, room * 0.53)
     }
 
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
@@ -137,51 +157,115 @@ final class HexKeyControl: UIControl {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         let cap = keycapFrame == .zero ? bounds : keycapFrame
         // In the strip the mark sits on the suggestions' line, as tall as fits evenly around it
-        // there (19 pt, or less where the line leaves less room), and so does its pressed chip.
+        // there (27 pt, the height of iOS's globe and dictation glyphs below the keyboard, or less
+        // where the line leaves less room), and so does its pressed chip.
         let markMidY = inStrip ? (markCenterY ?? cap.midY) : cap.midY
         let room = inStrip ? 2 * min(markMidY - cap.minY, cap.maxY - markMidY) : cap.height
         if !inStrip {
             context.fillKeycap(
                 cap,
                 fill: isHighlighted ? palette.keyPressedFill : palette.keyFill,
+                shadow: palette.keyShadow,
                 radius: cornerRadius
             )
         } else if isHighlighted {
-            palette.keyPressedFill.setFill()
+            // In the strip the mark floats on iOS's glass at rest; draw its capsule only while pressed.
+            let fill = isWarm ? palette.stripHexWarmPressedFill : palette.stripHexPressedFill
+            fill.setFill()
             let chip = CGRect(x: cap.minX, y: markMidY - room / 2, width: cap.width, height: room)
             UIBezierPath(roundedRect: chip, cornerRadius: room / 2).fill()
         }
-        let markSize: CGFloat = inStrip ? min(19, room) : min(19, cap.height * 0.56)
+        let markSize = Self.markSize(inStrip: inStrip, room: room)
         let markRect = CGRect(x: cap.midX - markSize / 2, y: markMidY - markSize / 2, width: markSize, height: markSize)
         if isWarm {
-            HexMarkPath.draw(in: context, rect: markRect, color: palette.textBase, coreColor: palette.warmCore)
+            HexMarkPath.draw(in: context, rect: markRect, color: ink, coreColor: palette.warmCore)
         } else {
             // A tap dictates inside the keyboard now, so no ↗ "opens Hex" badge.
-            HexMarkPath.draw(in: context, rect: markRect, color: palette.textBase, coreColor: nil)
+            HexMarkPath.draw(in: context, rect: markRect, color: ink, coreColor: nil)
         }
         if let translatingTo {
             drawTranslationBadge(TranslationPasteChoice.badge(target: translatingTo), keycap: cap, mark: markRect)
         }
     }
 
+    /// The mark's colour: a key's label on its keycap, the glass's ink in the strip.
+    private var ink: UIColor { inStrip ? palette.textBase : palette.keyText }
+
     /// "EN" in a small capsule at the keycap's top trailing corner, over the mark's edge.
     private func drawTranslationBadge(_ code: String, keycap cap: CGRect, mark: CGRect) {
         let attributes: [NSAttributedString.Key: Any] = [
             .font: UIFont.systemFont(ofSize: 8.5, weight: .bold),
-            .foregroundColor: palette.isDark ? UIColor.black : UIColor.white,
+            .foregroundColor: (inStrip ? palette.isDark : palette.keysAreDark) ? UIColor.black : UIColor.white,
         ]
         let size = (code as NSString).size(withAttributes: attributes)
         let height: CGFloat = 12
         let width = max(height, ceil(size.width) + 6)
         // Inside the keycap, clear of its corner radius; in the strip (no keycap) beside the mark.
         let x = inStrip ? mark.maxX - width / 2 : min(cap.maxX - width - 2, mark.maxX - 3)
-        let y = inStrip ? mark.minY - height / 2 : cap.minY + 2
+        let y = inStrip ? max(0, mark.minY - height / 2) : cap.minY + 2
         let badge = CGRect(x: x, y: y, width: width, height: height)
-        palette.textBase.setFill()
+        ink.setFill()
         UIBezierPath(roundedRect: badge, cornerRadius: height / 2).fill()
         (code as NSString).draw(
             at: CGPoint(x: badge.midX - size.width / 2, y: badge.midY - size.height / 2),
             withAttributes: attributes
+        )
+    }
+}
+
+/// Launch arguments for the snapshot stage's motion scenes (`ios/scripts/motion-capture.sh`):
+/// `--motion-slow 4` plays the strip at a quarter speed, `--motion-trace` writes per-frame
+/// samples, and `--reduce-motion` plays it as Reduce Motion would.
+enum MotionDebug {
+    nonisolated static let slow: Double = {
+        let args = ProcessInfo.processInfo.arguments
+        guard let i = args.firstIndex(of: "--motion-slow"), i + 1 < args.count else { return 1 }
+        return max(1, Double(args[i + 1]) ?? 1)
+    }()
+    nonisolated static let tracing = ProcessInfo.processInfo.arguments.contains("--motion-trace")
+    nonisolated static let reduceMotion = ProcessInfo.processInfo.arguments.contains("--reduce-motion")
+}
+
+/// The recording strip's one spring family (Kit's motion tokens, no bounce): the bar, its
+/// dots, ✕ and ✓, and the spinner all move on these, so nothing in the strip runs on its own clock.
+enum StripMotion {
+    /// Things arriving: ✕ and ✓, the Hex key coming back, the spinner, the dots cooling.
+    static let settle: TimeInterval = 0.3
+    /// Things leaving, a fifth quicker.
+    static let settleExit: TimeInterval = 0.24
+    /// The soft edge the dots come out of the Hex key behind, across the bar, and home again.
+    static let grow: TimeInterval = 0.4
+    static let shrink: TimeInterval = 0.32
+    /// ✓'s mark handing its spot to the spinner.
+    static let markExit: TimeInterval = 0.15
+    /// Reduce Motion: a fade and nothing else.
+    static let reducedFade: TimeInterval = 0.18
+    /// ✕, ✓ and the Hex key start this much smaller and grow into place as they fade in.
+    static let controlScale: CGFloat = 0.86
+
+    /// Settings › Keyboard › Animate suggestions, as the keyboard last synced it
+    /// (`FullKeyboardView.syncSettings`): off, everything here fades as under Reduce Motion.
+    @MainActor static var animatesSuggestions = true
+
+    @MainActor static var reduced: Bool {
+        !animatesSuggestions || UIAccessibility.isReduceMotionEnabled || MotionDebug.reduceMotion
+    }
+
+    /// A no-bounce spring. Durations stretch with `--motion-slow` through the window's layer
+    /// speed; UIKit counts delays in real time, so those are stretched here. `fresh`: the values
+    /// were only just set (nothing on screen yet), so the spring starts from them, not from what
+    /// the layer last showed.
+    @MainActor static func animate(
+        _ duration: TimeInterval,
+        delay: TimeInterval = 0,
+        fresh: Bool = false,
+        _ changes: @escaping @MainActor @Sendable () -> Void,
+        completion: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) {
+        UIView.animate(
+            springDuration: duration, bounce: 0, initialSpringVelocity: 0, delay: delay * MotionDebug.slow,
+            options: fresh ? [.allowUserInteraction] : [.beginFromCurrentState, .allowUserInteraction],
+            animations: changes, completion: completion
         )
     }
 }
@@ -194,53 +278,37 @@ final class HexKeyRecordingPanel: UIView {
     var palette = FullKeyboardPalette(isDark: false) { didSet { if palette != oldValue { applyPalette() } } }
     var onDone: (() -> Void)?
     var onCancel: (() -> Void)?
-    var onCycleStyle: (() -> Void)?
 
     let scope: DotScopeHostView
-    private let styleButton = UIButton(type: .custom)
     private let well = UIView()
     private let cancelButton = PanelKeyButton()
     private let doneButton = PanelKeyButton()
     private let doneSpinner = UIActivityIndicatorView(style: .medium)
-    private var isTranscribing = false
+    private var currentPhase: DotScopePhase?
+    private var showsSpinner = false
     /// Width of one modifier key, so ✕ lines up with 123 + space's start.
     var sideKeyWidth: CGFloat = 50 { didSet { setNeedsLayout() } }
     var horizontalInset: CGFloat = 0 { didSet { setNeedsLayout() } }
     var metrics = KeyboardMetrics.portrait { didSet { setNeedsLayout() } }
     /// The Hex key sits on the left (Settings › Keyboard › Hex key): ✓ and ✕ lead.
     var hexOnLeading = false { didSet { if hexOnLeading != oldValue { setNeedsLayout() } } }
-    /// Record typing logs is recording: the mark the strip shows, at the well's end away
-    /// from ✕ and ✓.
-    var showsLoggingMark = false {
-        didSet {
-            guard showsLoggingMark != oldValue else { return }
-            if showsLoggingMark, loggingMark == nil {
-                let mark = TypingLogMarkView()
-                mark.textColor = palette.textMuted
-                addSubview(mark)
-                loggingMark = mark
-            }
-            loggingMark?.isHidden = !showsLoggingMark
-            setNeedsLayout()
-        }
-    }
-    private var loggingMark: TypingLogMarkView?
+    /// The x's a live dictation keeps to on the split keyboard (`KeyboardLayout.liveColumn`):
+    /// the well, ✕ and ✓ stay between them. nil: the keys' own edges.
+    var column: ClosedRange<CGFloat>? { didSet { if column != oldValue { setNeedsLayout() } } }
 
     init(loudness: @escaping () -> Float) {
-        var tuning = DotScopeTuning.bar(leadingInset: 0, trailingInset: 0, fade: 24, spacing: 5)
+        var tuning = DotScopeTuning.bar(leadingInset: 0, trailingInset: 0, fade: 24, spacing: 2.7)
         tuning.height = Float(KeyboardMetrics.portrait.stripPillHeight)
+        tuning.transition = Float(StripMotion.settle)
         // Cap drawables at 2 inside the keyboard extension to save ~2.2 MB of IOSurface RAM.
         scope = DotScopeHostView(tuning: tuning, maximumDrawableCount: 2)
         super.init(frame: .zero)
         scope.drawPlate = false
+        scope.look = .strip
         scope.loudnessProvider = loudness
-        scope.reduceMotion = UIAccessibility.isReduceMotionEnabled
+        scope.reduceMotion = StripMotion.reduced
+        scope.hostFades = true
         scope.useDemoVoice = ProcessInfo.processInfo.arguments.contains("--snap-state")
-
-        styleButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
-        styleButton.semanticContentAttribute = .forceRightToLeft
-        styleButton.addTarget(self, action: #selector(cycleStyle), for: .touchUpInside)
-        styleButton.accessibilityHint = "Changes the dictation style"
 
         well.layer.cornerRadius = 20
         well.layer.cornerCurve = .continuous
@@ -256,9 +324,9 @@ final class HexKeyRecordingPanel: UIView {
         doneButton.addTarget(self, action: #selector(done), for: .touchUpInside)
 
         doneSpinner.hidesWhenStopped = true
-        doneSpinner.color = palette.textBase
+        doneSpinner.color = palette.keyText
         doneSpinner.isUserInteractionEnabled = false
-        for view in [styleButton, well, cancelButton, doneButton, doneSpinner] {
+        for view in [well, cancelButton, doneButton, doneSpinner] {
             addSubview(view)
         }
         applyPalette()
@@ -272,81 +340,178 @@ final class HexKeyRecordingPanel: UIView {
         scope.tearDown()
     }
 
-    func update(phase: DotScopePhase, style: DictationStyle) {
-        isTranscribing = phase == .processing
+    func update(phase: DotScopePhase, style _: DictationStyle = .polished) {
+        guard phase != currentPhase else { return }
+        let wasShowingSpinner = showsSpinner
+        let firstUpdate = currentPhase == nil
+        currentPhase = phase
+        showsSpinner = phase == .processing
         scope.phase = phase
-        // The scope, then two round buttons, ✕ and ✓; once the recording stops the ✓ turns into
-        // the spinner in the same spot, so there's one place to look, and ✕ still cancels.
-        doneButton.symbol = isTranscribing ? nil : "checkmark"
+        // The scope, then two round buttons, ✕ and ✓, both there from the tap: while starting
+        // (waiting for the first audio buffer) only the dots, still at rest, say the mic isn't
+        // live yet. While transcribing, ✓'s spot shows the spinner.
         doneButton.isPrimary = true
-        doneButton.isEnabled = !isTranscribing
-        doneButton.accessibilityLabel = isTranscribing ? "Transcribing" : "Done"
-        if isTranscribing { doneSpinner.startAnimating() } else { doneSpinner.stopAnimating() }
-        let config = UIImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
-        styleButton.setImage(
-            UIImage(systemName: "chevron.down", withConfiguration: config)?
-                .withTintColor(palette.textMuted, renderingMode: .alwaysOriginal),
-            for: .normal
-        )
-        styleButton.setTitle(style.label + " ", for: .normal)
-        styleButton.accessibilityLabel = "Style: \(style.label)"
-        setNeedsLayout()
+        doneButton.isEnabled = !showsSpinner
+        doneButton.accessibilityLabel = switch phase {
+        case .processing: String(localized: "Transcribing")
+        default: String(localized: "Done")
+        }
+        doneButton.accessibilityValue = phase == .starting ? String(localized: "Starting microphone") : nil
+        if firstUpdate {
+            doneButton.symbol = showsSpinner ? nil : "checkmark"
+            if showsSpinner {
+                doneSpinner.alpha = 1
+                doneSpinner.transform = .identity
+                doneSpinner.startAnimating()
+            } else {
+                doneSpinner.alpha = 0
+                doneSpinner.stopAnimating()
+            }
+        } else if showsSpinner != wasShowingSpinner {
+            swapDone(toSpinner: showsSpinner)
+        } else {
+            doneButton.symbol = showsSpinner ? nil : "checkmark"
+        }
+    }
+
+    /// ✕ and ✓ at rest (shown), or gone: ✓ a little smaller in the Hex key's spot, and ✕ tucked
+    /// under it, so ✕ slides out from ✓ as it comes. With Reduce Motion they only fade.
+    func setControls(shown: Bool) {
+        let moves = !StripMotion.reduced
+        let s = StripMotion.controlScale
+        let small = CGAffineTransform(scaleX: s, y: s)
+        doneButton.alpha = shown ? 1 : 0
+        cancelButton.alpha = shown ? 1 : 0
+        doneButton.transform = shown || !moves ? .identity : small
+        let tuck = doneButton.center.x - cancelButton.center.x
+        cancelButton.transform = shown || !moves ? .identity : CGAffineTransform(translationX: tuck, y: 0).scaledBy(x: s, y: s)
+        // The spinner in ✓'s spot leaves with it, into the Hex key's spot.
+        doneSpinner.alpha = shown && showsSpinner ? 1 : 0
+        doneSpinner.transform = shown || !moves ? .identity : small
+    }
+
+    /// The well's frame in the panel: where the dots are.
+    var wellFrame: CGRect { well.frame }
+
+    /// The dots' side of the soft edge they come out of the Hex key behind.
+    var dotsMask: StripRevealMask? {
+        get { well.mask as? StripRevealMask }
+        set { well.mask = newValue }
+    }
+
+    /// ✓ hands its spot to the spinner (and back) on the scope's own spring: the mark fades
+    /// and shrinks a little as the spinner grows in, so the button never stands empty.
+    private func swapDone(toSpinner: Bool) {
+        let animated = window != nil
+        let moves = animated && !StripMotion.reduced
+        let small = CGAffineTransform(scaleX: 0.6, y: 0.6)
+        if toSpinner {
+            doneSpinner.alpha = 0
+            doneSpinner.transform = moves ? small : .identity
+            doneSpinner.startAnimating()
+        }
+        let changes = {
+            self.doneSpinner.alpha = toSpinner ? 1 : 0
+            self.doneSpinner.transform = toSpinner || !moves ? .identity : small
+        }
+        guard animated else {
+            doneButton.symbol = toSpinner ? nil : "checkmark"
+            changes()
+            if !toSpinner { doneSpinner.stopAnimating() }
+            return
+        }
+        UIView.transition(
+            with: doneButton,
+            duration: toSpinner ? StripMotion.markExit : StripMotion.settle,
+            options: [.transitionCrossDissolve, .allowUserInteraction, .beginFromCurrentState]
+        ) {
+            self.doneButton.symbol = toSpinner ? nil : "checkmark"
+        }
+        UIView.animate(
+            springDuration: StripMotion.settle, bounce: 0, initialSpringVelocity: 0,
+            delay: (toSpinner ? 0.06 : 0) * MotionDebug.slow,
+            options: [.beginFromCurrentState, .allowUserInteraction], animations: changes
+        ) { _ in
+            if !toSpinner, !self.showsSpinner { self.doneSpinner.stopAnimating() }
+        }
     }
 
     private func applyPalette() {
-        styleButton.setTitleColor(palette.textMuted, for: .normal)
-        well.backgroundColor = palette.wellFill
         scope.isDark = palette.isDark
         cancelButton.palette = palette
         doneButton.palette = palette
-        doneSpinner.color = palette.textBase
-        loggingMark?.textColor = palette.textMuted
+        // On the Done key, in a key's label colour.
+        doneSpinner.color = palette.keyText
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let innerLeft = horizontalInset + metrics.side
-        let innerRight = bounds.width - horizontalInset - metrics.side
+        let innerLeft = column?.lowerBound ?? horizontalInset + metrics.side
+        let innerRight = column?.upperBound ?? bounds.width - horizontalInset - metrics.side
         // The strip's pill height, as far below its top as its pills are (on the words' line).
         let rowH = metrics.stripPillHeight
         let rowY = metrics.stripInset
 
         doneButton.cornerRadius = rowH / 2
         cancelButton.cornerRadius = rowH / 2
+        // Bounds and centre, not frames: ✕ and ✓ may be mid-scale as they come and go.
+        let doneRect: CGRect
+        let cancelRect: CGRect
         if hexOnLeading {
-            doneButton.frame = CGRect(x: innerLeft, y: rowY, width: rowH, height: rowH)
-            cancelButton.frame = CGRect(x: doneButton.frame.maxX + 6, y: rowY, width: rowH, height: rowH)
+            doneRect = CGRect(x: innerLeft, y: rowY, width: rowH, height: rowH)
+            cancelRect = CGRect(x: doneRect.maxX + 6, y: rowY, width: rowH, height: rowH)
         } else {
-            doneButton.frame = CGRect(x: innerRight - rowH, y: rowY, width: rowH, height: rowH)
-            cancelButton.frame = CGRect(x: doneButton.frame.minX - 6 - rowH, y: rowY, width: rowH, height: rowH)
+            doneRect = CGRect(x: innerRight - rowH, y: rowY, width: rowH, height: rowH)
+            cancelRect = CGRect(x: doneRect.minX - 6 - rowH, y: rowY, width: rowH, height: rowH)
         }
-        doneSpinner.center = CGPoint(x: doneButton.frame.midX, y: doneButton.frame.midY)
+        for (button, rect) in [(doneButton, doneRect), (cancelButton, cancelRect)] {
+            button.bounds = CGRect(origin: .zero, size: rect.size)
+            button.center = CGPoint(x: rect.midX, y: rect.midY)
+        }
+        let hitTop = max(0, rowY)
+        let hitBottom = max(0, bounds.height - (rowY + rowH))
+        let innerHit: CGFloat = 2
+        let outerHit = max(6, 44 - rowH - innerHit)
+        if hexOnLeading {
+            doneButton.hitOutsets = UIEdgeInsets(top: hitTop, left: outerHit, bottom: hitBottom, right: innerHit)
+            cancelButton.hitOutsets = UIEdgeInsets(top: hitTop, left: innerHit, bottom: hitBottom, right: outerHit)
+        } else {
+            doneButton.hitOutsets = UIEdgeInsets(top: hitTop, left: innerHit, bottom: hitBottom, right: outerHit)
+            cancelButton.hitOutsets = UIEdgeInsets(top: hitTop, left: outerHit, bottom: hitBottom, right: innerHit)
+        }
+        doneSpinner.center = CGPoint(x: doneRect.midX, y: doneRect.midY)
 
-        // No room for the style chip in the strip; the Hex key's menu sets the style.
-        styleButton.isHidden = true
-        let wellLeft = hexOnLeading ? cancelButton.frame.maxX + 6 : innerLeft
-        let wellRight = hexOnLeading ? innerRight : cancelButton.frame.minX - 6
+        let wellLeft = hexOnLeading ? cancelRect.maxX + 6 : innerLeft
+        let wellRight = hexOnLeading ? innerRight : cancelRect.minX - 6
         well.frame = CGRect(x: wellLeft, y: rowY, width: max(24, wellRight - wellLeft), height: rowH)
-        if let loggingMark, showsLoggingMark {
-            // The scope stops short of the mark, so its dots never run under the text.
-            let size = loggingMark.sizeThatFits(bounds.size)
-            let markX = hexOnLeading ? well.frame.maxX - 14 - size.width : well.frame.minX + 14
-            loggingMark.frame = CGRect(x: markX, y: well.frame.midY - size.height / 2, width: size.width, height: size.height)
-            if hexOnLeading {
-                let end = loggingMark.frame.minX - 6 - well.frame.minX
-                scope.frame = CGRect(x: 0, y: 0, width: max(0, end), height: well.bounds.height)
-            } else {
-                let lead = loggingMark.frame.maxX + 6 - well.frame.minX
-                scope.frame = CGRect(x: lead, y: 0, width: max(0, well.bounds.width - lead), height: well.bounds.height)
-            }
-        } else {
-            scope.frame = well.bounds
-        }
+        scope.frame = well.bounds
     }
 
     @objc private func done() { onDone?() }
     @objc private func cancel() { onCancel?() }
-    @objc private func cycleStyle() { onCycleStyle?() }
+
+    func debugMotionSample() -> [String: Double] {
+        func layer(_ view: UIView) -> CALayer { view.layer.presentation() ?? view.layer }
+        let pose = scope.debugPose
+        return [
+            "cancel": view(cancelButton),
+            "cancelX": layer(cancelButton).frame.midX,
+            "cancelScale": Double(layer(cancelButton).transform.m11),
+            "done": view(doneButton),
+            "doneScale": Double(layer(doneButton).transform.m11),
+            "spinner": doneSpinner.isAnimating ? view(doneSpinner) : 0,
+            "doneSymbol": showsSpinner ? 0 : 1,
+            "scopeOpacity": Double(pose.opacity),
+            "scopeLive": Double(pose.live),
+            "scopeCool": Double(pose.cool),
+            "scopeGrid": Double(pose.grid),
+            "scopeGlow": Double(pose.glow),
+        ]
+    }
+
+    private func view(_ v: UIView) -> Double {
+        v.isHidden ? 0 : Double((v.layer.presentation() ?? v.layer).opacity)
+    }
 }
 
 /// A keycap-styled button for the recording panel.
@@ -389,11 +554,17 @@ final class PanelKeyButton: UIControl {
     override func draw(_ rect: CGRect) {
         guard let context = UIGraphicsGetCurrentContext() else { return }
         if isHighlighted {
-            context.fillKeycap(bounds, fill: palette.keyPressedFill, radius: cornerRadius)
+            // A plain one (the emoji panel's ABC and delete) is on the glass, not a key.
+            context.fillKeycap(bounds, fill: isPlain ? palette.systemPressedFill : palette.keyPressedFill, radius: cornerRadius)
         } else if !isPlain {
             context.fillKeycap(bounds, fill: isPrimary ? palette.keyFill : palette.functionFill, radius: cornerRadius)
         }
-        let ink = isEnabled ? palette.textBase : palette.textMuted
+        // A label on a key's own fill takes the keys' label colour; on the glass, or the
+        // secondary fill over it, the glass's ink.
+        let onKey = !isPlain && (isHighlighted || isPrimary)
+        let ink = isEnabled
+            ? (onKey ? palette.keyText : palette.textBase)
+            : (onKey ? palette.keyTextMuted : palette.textMuted)
         if let symbol {
             let config = drawsLikeKeys
                 ? UIImage.SymbolConfiguration(pointSize: bounds.height < 34 ? 16 : 18, weight: .regular)
@@ -420,11 +591,22 @@ final class PanelKeyButton: UIControl {
 }
 
 /// Holding the Hex key: dictation styles, then the dictation language when there are choices,
-/// then Translate to <language> (on or off) and the target to translate into. The language
-/// page takes a language off with a long press and Remove, and adds one from More languages….
+/// then Translate to <language> (on or off) and the target to translate into, and last Open Hex,
+/// which opens the app at Home (a tap that says Open Hex, the one way the keyboard opens it).
+/// The language page takes a language off with a long press and Remove, and adds one from More
+/// languages….
 @MainActor
 final class HexStyleMenuView: UIView {
     enum Page { case styles, languages, moreLanguages, translation }
+    /// The whole menu from the Hex key, or one part of it from its tool in the bar.
+    enum Scope { case all, style, translation }
+
+    var scope: Scope = .all {
+        didSet {
+            page = scope == .translation ? .translation : .styles
+            rebuild()
+        }
+    }
 
     var palette = FullKeyboardPalette(isDark: false) { didSet { rebuild() } }
     var style: DictationStyle = .polished { didSet { rebuild() } }
@@ -447,6 +629,8 @@ final class HexStyleMenuView: UIView {
     /// Translate to <language> switched on (true) or off.
     var onTranslationToggle: ((Bool) -> Void)?
     var onTranslationTarget: ((String) -> Void)?
+    /// The last row, Open Hex: shown while set.
+    var onOpenHex: (() -> Void)? { didSet { if (onOpenHex == nil) != (oldValue == nil) { rebuild() } } }
     var onDismiss: (() -> Void)?
     var onHoverChanged: (() -> Void)?
     /// The Hex key's keycap, in this view's coordinates; the panel opens above it.
@@ -554,6 +738,7 @@ final class HexStyleMenuView: UIView {
                     self?.show(page: .languages)
                 })
             }
+            if scope == .style { break }
             if let translationTarget {
                 // A switch: lit with a checkmark while on, like a picked style.
                 let on = isTranslating
@@ -568,6 +753,11 @@ final class HexStyleMenuView: UIView {
                         self?.show(page: .translation)
                     })
                 }
+            }
+            if onOpenHex != nil {
+                rows.append(makeRow(title: String(localized: "Open Hex"), selected: false, showsTopDivider: true) { [weak self] in
+                    self?.onOpenHex?()
+                })
             }
         case .languages:
             let automatic = automaticLanguage.map {
@@ -624,10 +814,17 @@ final class HexStyleMenuView: UIView {
             }
         case .translation:
             // Picking a target turns translation on: that's why you'd pick one here.
-            for id in translationTargets {
+            let isOff = scope == .translation && !isTranslating
+            if scope == .translation {
+                rows.append(makeRow(title: String(localized: "Off"), selected: isOff) { [weak self] in
+                    self?.onTranslationToggle?(false)
+                })
+            }
+            let targets = translationTargets.isEmpty && scope == .translation ? [translationTarget].compactMap { $0 } : translationTargets
+            for id in targets {
                 let name = TranslationPasteChoice.name(of: id)
                 let current = translationTarget.map { Locale.Language(identifier: $0).minimalIdentifier }
-                rows.append(makeRow(title: name, selected: id == current) { [weak self] in
+                rows.append(makeRow(title: name, selected: id == current && !isOff) { [weak self] in
                     self?.onTranslationTarget?(id)
                 })
             }
@@ -791,7 +988,8 @@ final class HexStyleMenuView: UIView {
             let activeHover = isHighlighted || isSlideHovered
             let lit = isChosen || activeHover
             if lit {
-                let fill = activeHover ? palette.keyPressedFill : palette.selectFill
+                // The menu is on the system look, so its pressed row is the system's grey.
+                let fill = activeHover ? palette.systemPressedFill : palette.selectFill
                 fill.setFill()
                 UIBezierPath(roundedRect: bounds, cornerRadius: 8.5).fill()
             }
@@ -826,5 +1024,38 @@ final class HexStyleMenuView: UIView {
                 )
             }
         }
+    }
+}
+/// A mask with one soft vertical edge: clear on one side, opaque on the other, and a
+/// `feather`-wide ramp between, so whatever it uncovers comes in behind a soft edge, never a
+/// hard crop. Move the edge with `place(bandStart:)` inside an animation.
+final class StripRevealMask: UIView {
+    static let feather: CGFloat = 44
+    /// How far the mask reaches either side of its edge, past anything it covers.
+    static let reach: CGFloat = 2000
+    let opaqueAfter: Bool
+
+    override class var layerClass: AnyClass { CAGradientLayer.self }
+
+    init(opaqueAfter: Bool) {
+        self.opaqueAfter = opaqueAfter
+        super.init(frame: CGRect(x: 0, y: -200, width: Self.reach * 2 + Self.feather, height: 600))
+        let gradient = layer as! CAGradientLayer
+        let clear = UIColor.clear.cgColor
+        let solid = UIColor.black.cgColor
+        gradient.colors = opaqueAfter ? [clear, clear, solid, solid] : [solid, solid, clear, clear]
+        let w = bounds.width
+        gradient.locations = [0, NSNumber(value: Double(Self.reach / w)), NSNumber(value: Double((Self.reach + Self.feather) / w)), 1]
+        gradient.startPoint = CGPoint(x: 0, y: 0.5)
+        gradient.endPoint = CGPoint(x: 1, y: 0.5)
+        isUserInteractionEnabled = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Puts the ramp's start at `x` in the masked view's coordinates.
+    func place(bandStart x: CGFloat) {
+        center = CGPoint(x: x - Self.reach + bounds.width / 2, y: center.y)
     }
 }

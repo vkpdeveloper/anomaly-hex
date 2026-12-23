@@ -12,6 +12,8 @@ mod completions;
 mod embedded;
 mod human;
 mod launch;
+mod local_models;
+mod meeting_import;
 mod prepare;
 mod progress;
 mod transcribe;
@@ -85,6 +87,11 @@ pub enum ControlCli {
         /// processing.
         #[arg(long)]
         raw: bool,
+        /// With `start` or `toggle` (macOS): record this dictation from the
+        /// connected microphone named (exactly as Settings lists it, any
+        /// case, or a unique part of its name); the saved microphone stays.
+        #[arg(long, value_name = "NAME")]
+        mic: Option<String>,
         #[command(flatten)]
         output: Output,
     },
@@ -288,7 +295,8 @@ pub enum ModelCommand {
         /// A model id from `hex model list`.
         model: String,
         /// A language the model supports (default: its best match for the
-        /// current language).
+        /// current language), or a comma list such as en,es: Auto, picking
+        /// only among those (Labs › Only my languages).
         #[arg(long)]
         language: Option<String>,
         #[command(flatten)]
@@ -300,6 +308,12 @@ pub enum ModelCommand {
         model: Option<String>,
         #[arg(long)]
         language: Option<String>,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// Swap the dictation model with the other one Labs › Model switch
+    /// shortcut saved, and back. Never downloads.
+    Switch {
         #[command(flatten)]
         output: Output,
     },
@@ -344,7 +358,8 @@ pub enum ModelCommand {
     /// Check Hex's copy of an import (or a found file) again; a copy whose contents
     /// still match is ready again.
     Repair { model: String },
-    /// Remove Hex's copy of an imported model, or forget a found one (its file stays).
+    /// Delete a downloaded model or Hex's copy of an import, or forget a found
+    /// file (it stays); never the selected model.
     Remove { model: String },
 }
 
@@ -372,19 +387,6 @@ pub enum WindowCommand {
     },
     /// Close the window. Hex keeps running in the menu bar.
     Hide {
-        #[command(flatten)]
-        output: Output,
-    },
-    /// Labs: open the window on a playground story by its path, name, or
-    /// slug (`Prototypes/HUD/Processing`, `prototypes-hud-processing`).
-    Story {
-        story: String,
-        /// The variant, by number from 1 or by name.
-        #[arg(long)]
-        variant: Option<String>,
-        /// Run the story's `r` trigger once it's open, as pressing R does.
-        #[arg(long)]
-        play: bool,
         #[command(flatten)]
         output: Output,
     },
@@ -466,13 +468,22 @@ pub fn run(command: ControlCli, top_level: impl FnOnce() -> clap::Command) -> u8
             action,
             print,
             raw,
+            mic,
             output,
         } => {
-            if let Err(error) = super::check_flags(action, print, raw) {
+            if let Err(error) = super::check_flags(action, print, raw, mic.is_some()) {
                 eprintln!("hex: {}", error.message);
                 return 2;
             }
-            send(ControlCommand::Dictation { action, print, raw }, output)
+            send(
+                ControlCommand::Dictation {
+                    action,
+                    print,
+                    raw,
+                    mic,
+                },
+                output,
+            )
         }
         ControlCli::PasteLast { output } => send(ControlCommand::PasteLast, output),
         ControlCli::TypedText { output } => send(ControlCommand::TypedText, output),
@@ -498,35 +509,14 @@ pub fn run(command: ControlCli, top_level: impl FnOnce() -> clap::Command) -> u8
                 language,
                 output,
             } => install_model(model, language, output),
+            ModelCommand::Switch { output } => send(ControlCommand::ModelSwitch, output),
             ModelCommand::Cancel { output } => send(ControlCommand::ModelCancel, output),
-            ModelCommand::Import { path, name } => report(import_model(&path, name.as_deref())),
-            ModelCommand::Rename { model, name } => report(imported(&model).and_then(|id| {
-                crate::transcription::custom_models::rename(id, &name)?;
-                println!("renamed\t{}", id.as_str());
-                Ok(())
-            })),
-            ModelCommand::Repair { model } => report(imported(&model).and_then(|id| {
-                crate::transcription::custom_models::repair(
-                    id,
-                    &std::sync::atomic::AtomicBool::new(false),
-                )?;
-                println!("ready\t{}", id.as_str());
-                Ok(())
-            })),
-            ModelCommand::Remove { model } => report(imported(&model).and_then(|id| {
-                let settings = crate::app_settings::AppSettings::load().unwrap_or_default();
-                if settings.transcription.model
-                    == crate::transcription::models::TranscriptionModelId::Custom(id)
-                {
-                    color_eyre::eyre::bail!(
-                        "{} is the selected model; choose another with `hex model use` first",
-                        id.as_str()
-                    );
-                }
-                crate::transcription::custom_models::remove(id)?;
-                println!("removed\t{}", id.as_str());
-                Ok(())
-            })),
+            ModelCommand::Import { path, name } => {
+                report(local_models::import(&path, name.as_deref()))
+            }
+            ModelCommand::Rename { model, name } => report(local_models::rename(&model, &name)),
+            ModelCommand::Repair { model } => report(local_models::repair(&model)),
+            ModelCommand::Remove { model } => report(local_models::remove(&model)),
             command => offline_model(command),
         },
         ControlCli::Window { command } => match command {
@@ -534,19 +524,6 @@ pub fn run(command: ControlCli, top_level: impl FnOnce() -> clap::Command) -> u8
                 send(ControlCommand::WindowShow { pane }, output)
             }
             WindowCommand::Hide { output } => send(ControlCommand::WindowHide, output),
-            WindowCommand::Story {
-                story,
-                variant,
-                play,
-                output,
-            } => send(
-                ControlCommand::WindowStory {
-                    story,
-                    variant,
-                    play,
-                },
-                output,
-            ),
         },
         ControlCli::Onboarding {
             command: OnboardingCommand::Reset { output },
@@ -653,7 +630,9 @@ fn select_installed(
     if crate::app_settings::AppSettings::read()
         .is_ok_and(|settings| settings.transcription == *selection)
     {
-        let name = crate::transcription::models::definition(selection.model).name;
+        let name = crate::transcription::models::definition(selection.model)
+            .name
+            .to_string();
         println!("{name} ({}) is already selected", selection.language);
         return 0;
     }
@@ -704,7 +683,9 @@ fn select_in_running_hex(
 fn save_selection(
     selection: &crate::transcription::models::TranscriptionSelection,
 ) -> color_eyre::Result<String> {
-    let name = crate::transcription::models::definition(selection.model).name;
+    let name = crate::transcription::models::definition(selection.model)
+        .name
+        .to_string();
     let mut settings = crate::app_settings::AppSettings::load()?;
     if settings.transcription == *selection {
         return Ok(format!(
@@ -714,26 +695,6 @@ fn save_selection(
     }
     settings.save_transcription(selection.clone())?;
     Ok(format!("Switched to {name} ({})", selection.language))
-}
-
-/// `hex model import`: checks, copies, and records the file here, in this
-/// process; a running Hex lists it at once.
-fn import_model(path: &std::path::Path, name: Option<&str>) -> color_eyre::Result<()> {
-    use crate::transcription::custom_models;
-    let id = custom_models::import(path, name, &std::sync::atomic::AtomicBool::new(false))?;
-    let definition = custom_models::definition(id);
-    println!("imported\t{}\t{}", id.as_str(), definition.name);
-    Ok(())
-}
-
-/// The import or found model in use that `model` names.
-fn imported(model: &str) -> color_eyre::Result<crate::transcription::models::CustomModelId> {
-    use crate::transcription::custom_models;
-    crate::transcription::models::CustomModelId::parse(model)
-        .filter(|id| custom_models::is_registered(*id))
-        .ok_or_else(|| {
-            color_eyre::eyre::eyre!("no imported model is {model}; run `hex model list`")
-        })
 }
 
 /// The selection a local model command names: `model` with its remembered
@@ -751,22 +712,29 @@ fn selection(
 /// `hex model status|devices|check|transcribe`, run in this process.
 #[cfg(not(target_os = "macos"))]
 fn offline_model(command: ModelCommand) -> u8 {
-    use crate::transcription::models::{definition, is_installed, is_verified, model_path};
+    use crate::transcription::models::{definition, model_path};
+    use crate::transcription::readiness::readiness;
     report((|| match command {
         ModelCommand::Status { model, language } => {
+            // Found catalog files count as installed, as `hex model list` says.
+            let _ = crate::transcription::found_models::scan();
             let selection = selection(model, language)?;
             let model = definition(selection.model);
-            let installed = is_installed(model, &selection.language);
+            let status = readiness(&model, &selection.language);
             println!(
                 "{}\t{}\t{}\t{}",
-                if installed { "installed" } else { "missing" },
-                if installed && is_verified(model) {
+                if status.installed {
+                    "installed"
+                } else {
+                    "missing"
+                },
+                if status.ready {
                     "verified"
                 } else {
                     "unverified"
                 },
                 model.name,
-                model_path(model)?.display()
+                model_path(&model)?.display()
             );
             Ok(())
         }
@@ -829,11 +797,40 @@ fn meetings(command: crate::control::transcript_cli::MeetingsCommand) -> u8 {
         MeetingsCommand::Record { title, output } => {
             send(ControlCommand::MeetingRecord { title }, output)
         }
-        MeetingsCommand::Stop { output } => send(ControlCommand::MeetingStop, output),
+        MeetingsCommand::Stop { id, output } => send(ControlCommand::MeetingStop { id }, output),
+        MeetingsCommand::Mute { id, output } => send(
+            ControlCommand::MeetingMicrophone { muted: true, id },
+            output,
+        ),
+        MeetingsCommand::Unmute { id, output } => send(
+            ControlCommand::MeetingMicrophone { muted: false, id },
+            output,
+        ),
         MeetingsCommand::CopyLast { output } => send(ControlCommand::MeetingCopyLast, output),
         MeetingsCommand::Delete { id, output } => {
             send(ControlCommand::MeetingDelete { id }, output)
         }
+        MeetingsCommand::Retranscribe {
+            id,
+            cancel: true,
+            output,
+            ..
+        } => send(ControlCommand::MeetingRetranscribeCancel { id }, output),
+        MeetingsCommand::Retranscribe {
+            id,
+            language,
+            output,
+            ..
+        } => send(ControlCommand::MeetingRetranscribe { id, language }, output),
+        MeetingsCommand::RestoreTranscript { id, output } => {
+            send(ControlCommand::MeetingRestoreTranscript { id }, output)
+        }
+        MeetingsCommand::Import {
+            file,
+            title,
+            started_at,
+            output,
+        } => meeting_import::import(&file, title, started_at.as_deref(), output),
         command => report(crate::control::transcript_cli::meetings(&command)),
     }
 }
@@ -940,15 +937,19 @@ pub enum CaptureCommand {
         #[command(flatten)]
         output: Output,
     },
-    /// What routing sees for a capture and what it decides (Scrawl's
-    /// `route --explain`). Sends nothing.
+    /// What routing sees for a capture or a page URL, and what it decides. Sends nothing.
     Route {
         /// A bundle name, path, or `latest`.
-        capture: String,
+        #[arg(required_unless_present = "url")]
+        capture: Option<String>,
+        /// Explain this page URL instead of a capture, without recording anything
+        /// (`http://myapp.localhost:1355/board`).
+        #[arg(long, value_name = "URL", conflicts_with = "capture")]
+        url: Option<String>,
         /// Accepted for Scrawl's spelling; `route` only ever explains.
         #[arg(long, hide = true)]
         explain: bool,
-        /// Ask Jev again now (one call).
+        /// Ask Jev again now (one call); `--url` never asks.
         #[arg(long)]
         ask_jev: bool,
         #[command(flatten)]
@@ -1022,10 +1023,20 @@ pub fn capture(command: CaptureCommand) -> u8 {
         ),
         CaptureCommand::Route {
             capture,
+            url,
             explain: _,
             ask_jev,
             output,
-        } => (C::ScrawlCaptureRoute { capture, ask_jev }, output),
+        } => match (capture, url) {
+            (Some(capture), _) => (C::ScrawlCaptureRoute { capture, ask_jev }, output),
+            (None, Some(url)) => return explain_route_url(&url, output),
+            (None, None) => {
+                return print(
+                    ControlReply::error("invalid", "route needs a capture or --url"),
+                    output,
+                );
+            }
+        },
         CaptureCommand::Undo { output } => (C::ScrawlCaptureUndo, output),
         #[cfg(target_os = "linux")]
         CaptureCommand::Draw { output } => {
@@ -1061,6 +1072,31 @@ pub fn capture(command: CaptureCommand) -> u8 {
             _ => unreachable!("only capture commands"),
         };
         print(reply.unwrap_or_else(ControlReply::from), output)
+    }
+}
+
+/// `hex annotate route --url`: the dry run runs here, on every OS, and never needs Hex
+/// running or a capture.
+fn explain_route_url(url: &str, output: Output) -> u8 {
+    match crate::capture_host::routing::explain_url(url) {
+        Ok(explanation) => {
+            if output.json {
+                let body = serde_json::json!({
+                    "version": CONTROL_VERSION,
+                    "urlRoute": explanation,
+                });
+                return match serde_json::to_string_pretty(&body) {
+                    Ok(json) => {
+                        println!("{json}");
+                        0
+                    }
+                    Err(error) => fail(&error.to_string()),
+                };
+            }
+            print!("{}", explanation.text());
+            0
+        }
+        Err(error) => print(ControlReply::error("invalid", format!("{error:#}")), output),
     }
 }
 
@@ -1456,8 +1492,8 @@ mod tests {
         assert!(text.starts_with("Hex 2.3.1 (pid 42, 412 MB)\n"));
         assert!(text.contains("Meeting      recording “Design sync” for 1:02:03\n"));
         assert!(text.ends_with("Labs         none\n"));
-        report.labs = vec!["live-text".into(), "meetings".into()];
-        assert!(human_status(&report).ends_with("Labs         live-text, meetings\n"));
+        report.labs = vec!["live-text".into(), "meeting-shortcut".into()];
+        assert!(human_status(&report).ends_with("Labs         live-text, meeting-shortcut\n"));
     }
 
     #[test]

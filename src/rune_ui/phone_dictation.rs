@@ -2,6 +2,7 @@
 //! reaches this computer, the pairing code, and the port
 //! (`crate::local_api::phone`).
 
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use rune::{El, TextEdit, Tx, col, row, text};
@@ -10,7 +11,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, TextInput};
 use super::Ui;
 use super::controls::{DESCRIPTION, Paint};
 use crate::desktop::i18n::{tr, tr_fill};
-use crate::local_api::phone::{self, RouteKind, Status};
+use crate::local_api::phone::{self, Listening, Route, RouteKind, Status};
 
 /// How long the port field rests after typing before its port is saved
 /// (or, when it isn't a port, put back).
@@ -18,7 +19,7 @@ const PORT_DELAY: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 pub(super) struct PhoneView {
-    pub(super) status: Status,
+    status: Status,
     /// The status generation last read, so a change is read once.
     seen: Option<u64>,
     port: TextEdit,
@@ -153,7 +154,7 @@ fn code(code: &str, p: Paint) -> El {
     let copy = Button::new(tr("Copy"))
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |_: &mut Ui, tx: &mut Tx| tx.copy(copy_code.clone()))
+        .on_press(move |_: &mut Ui, tx: &mut Tx| tx.copy(copy_code.clone()))
         .build(p.k)
         .key("phone-code-copy");
     let renew = Button::new(tr("New code"))
@@ -220,6 +221,28 @@ fn fact(p: Paint, key: &str, label: &str, value: El) -> El {
                 .grow(1.0),
         )
         .child(value)
+}
+
+/// Labs' Dictation group with the lab on, listening on both networks.
+pub(super) fn scene(ui: &mut Ui) {
+    *ui = super::mac_fixture();
+    ui.labs_open = true;
+    ui.settings.labs.phone_dictation = true;
+    ui.lab_store.group = Some(crate::labs::Feature::PhoneDictation.group());
+    ui.phone.status = Status::Listening(Listening {
+        port: 47213,
+        code: "7KQ2M9XD4FTA".into(),
+        routes: vec![
+            Route {
+                kind: RouteKind::Tailscale,
+                host: Ipv4Addr::new(100, 64, 0, 7),
+            },
+            Route {
+                kind: RouteKind::Lan,
+                host: Ipv4Addr::new(192, 168, 1, 20),
+            },
+        ],
+    });
 }
 
 #[cfg(test)]

@@ -7,10 +7,15 @@ struct ModelPreparationProgress: Sendable {
 }
 
 protocol LocalTranscribing: Actor {
+    nonisolated var engine: DictationEngine { get }
     nonisolated var displayName: String { get }
     var languageName: String { get }
     /// The BCP 47 identifier of the language it transcribes.
     var languageIdentifier: String { get }
+    /// The language (BCP 47) the last transcript came out in when it differs from
+    /// `languageIdentifier`: Labs › Two-language dictation's second language, when its
+    /// reading held most of the audio. Nil otherwise.
+    var lastTranscriptLanguage: String? { get }
 
     func prepare(
         progressHandler: @escaping @Sendable (ModelPreparationProgress) -> Void
@@ -21,8 +26,12 @@ protocol LocalTranscribing: Actor {
 }
 
 extension LocalTranscribing {
+    nonisolated var displayName: String { engine.displayName }
+
     /// English unless the engine says otherwise.
     var languageIdentifier: String { "en-US" }
+
+    var lastTranscriptLanguage: String? { nil }
 
     /// Engines without a recognition hint ignore the list and transcribe exactly as before.
     nonisolated func transcribe(_ audioURL: URL, vocabulary: [String]) async throws -> String {
@@ -75,11 +84,13 @@ actor ParakeetTranscriber: LocalTranscribing {
 
     private var manager: AsrManager?
 
-    nonisolated let displayName = "Parakeet V2"
+    nonisolated let engine: DictationEngine = .parakeetV2
     let languageName = "English"
 
-    private nonisolated static var cacheDirectory: URL {
-        AsrModels.defaultCacheDirectory(for: .v2)
+    /// In the App Group (`SpeechModelStore`), so Settings › Dictation › Speech model in keyboard can load
+    /// it too; FluidAudio finds it by its repo's folder name.
+    nonisolated static var cacheDirectory: URL {
+        SpeechModelStore.root.appendingPathComponent(Repo.parakeetV2.folderName, isDirectory: true)
     }
 
     nonisolated static var hasCachedModel: Bool {
@@ -137,38 +148,54 @@ actor ParakeetTranscriber: LocalTranscribing {
         self.manager = manager
         loaded = true
         compiled.markCurrent()
+        // Loaded, so every file is there (a download from before the marker, too).
+        SpeechModelStore.markComplete(Self.cacheDirectory)
         progress.update { $0.finish() }
     }
 
     /// FluidAudio's repo download alone, which resumes each file from its `.partial`.
     private func download(_ progress: ParakeetProgressFeed) async throws {
+        try await Self.downloadModel { fraction in
+            progress.update { $0.download(fraction) }
+        }
+    }
+
+    /// The download, for the app's engine and for Settings › Dictation › Speech model in keyboard;
+    /// `progress` gets the share downloaded. Marks the folder complete once every file is there.
+    nonisolated static func downloadModel(progress: @escaping @Sendable (Double) -> Void) async throws {
         let fraction = ProgressReading()
-        let directory = Self.cacheDirectory.deletingLastPathComponent()
+        SpeechModelStore.prepareRoot()
+        let directory = cacheDirectory.deletingLastPathComponent()
         do {
             try await StallWatch.run(
-                limit: Self.downloadStallLimit,
+                limit: downloadStallLimit,
                 progress: { fraction.value },
                 operation: {
                     // FluidAudio's download reports 0–50%, leaving the rest for a compile.
                     try await ModelHub.download(.parakeetV2, to: directory, progressHandler: { event in
                         fraction.value = event.fractionCompleted
-                        progress.update { $0.download(min(1, event.fractionCompleted * 2)) }
+                        progress(min(1, event.fractionCompleted * 2))
                     })
                     let vocabulary = Self.cacheDirectory.appendingPathComponent(ModelNames.ASR.vocabularyFile)
                     if !FileManager.default.fileExists(atPath: vocabulary.path) {
                         // The repo's listing brings it; this is for one that didn't.
+                        let remoteVocabulary = try ModelRegistry.resolveModel(
+                            Repo.parakeetV2.remotePath,
+                            ModelNames.ASR.vocabularyFile
+                        )
                         let data = try await ModelHub.fetchFile(
-                            from: ModelRegistry.resolveModel(Repo.parakeetV2.remotePath, ModelNames.ASR.vocabularyFile),
+                            from: remoteVocabulary,
                             description: ModelNames.ASR.vocabularyFile
                         )
                         try data.write(to: vocabulary, options: .atomic)
                     }
                 }
             )
+            SpeechModelStore.markComplete(cacheDirectory)
         } catch let error as DownloadError {
             // FluidAudio's descriptions carry Hugging Face paths and HTML; say it plainly.
             switch error {
-            case .invalidResponse, .rateLimited, .downloadFailed, .htmlErrorResponse, .invalidArtifact:
+            case .invalidResponse, .rateLimited, .downloadFailed, .htmlErrorResponse, .invalidArtifact, .stalled:
                 throw TranscriberError.downloadFailed
             default:
                 throw error
@@ -354,60 +381,10 @@ nonisolated struct ParakeetCompileRecord {
     func markCurrent() {
         defaults.set(system, forKey: key)
     }
-}
 
-/// Notes a Parakeet load that ended with Hex itself. iOS ends an app that passes its memory
-/// limit while Core ML compiles the model (an iPhone 11 sat at "50%", then closed), and a
-/// launch that loaded it again at once ended the same way every time. After that, Hex takes
-/// another engine (`SpeechEngineChoice`): Apple's, where it has the language, else it waits
-/// for a tap on Set up instead of loading Parakeet at launch. In the app's own defaults.
-nonisolated struct ParakeetLoadGuard {
-    static let message = String(localized: "Hex closed while loading the speech model. Close other apps, then tap Set up.")
-
-    private let loadingKey: String
-    private let interruptedKey: String
-    private let defaults: UserDefaults
-
-    /// `model` names the keys: "parakeet" for V2, as before, "parakeetUltra" for Ultra.
-    init(model: String = "parakeet", defaults: UserDefaults = .standard) {
-        loadingKey = "\(model).loadStartedAt"
-        interruptedKey = "\(model).loadInterrupted"
-        self.defaults = defaults
-    }
-
-    /// Once per launch: a load still marked as running belonged to a process that ended.
-    func noteLaunch() {
-        guard defaults.object(forKey: loadingKey) != nil else { return }
-        defaults.removeObject(forKey: loadingKey)
-        defaults.set(true, forKey: interruptedKey)
-    }
-
-    var lastLoadWasInterrupted: Bool {
-        defaults.bool(forKey: interruptedKey)
-    }
-
-    func begin() {
-        defaults.set(Date().timeIntervalSince1970, forKey: loadingKey)
-    }
-
-    /// Too little memory left to load Parakeet: counts as an interrupted load, so Hex picks
-    /// another engine (`SpeechEngineChoice`) instead of loading it.
-    func setAside() {
-        defaults.set(true, forKey: interruptedKey)
-    }
-
-    /// A load that returned, loaded or not; only a loaded one clears the interruption.
-    func end(loaded: Bool) {
-        defaults.removeObject(forKey: loadingKey)
-        if loaded {
-            defaults.removeObject(forKey: interruptedKey)
-        }
-    }
-
-    /// Forgets an interrupted load, for a person who asks to try again.
+    /// Core ML compiles again for files that moved: the next load says so and takes its time.
     func forget() {
-        defaults.removeObject(forKey: loadingKey)
-        defaults.removeObject(forKey: interruptedKey)
+        defaults.removeObject(forKey: key)
     }
 }
 

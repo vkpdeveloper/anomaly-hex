@@ -14,7 +14,7 @@ impl Feature {
     /// reader has already enforced any managed lock, and it is checked here
     /// as `encode` does.
     pub fn saved_on(self, settings: &AppSettings) -> bool {
-        self.on(settings) && self.shipped() && self.managed().is_none()
+        self.enabled_under(settings, crate::policy::Policy::current())
     }
 }
 
@@ -39,7 +39,7 @@ pub fn run(command: Option<&LabsCommand>) -> Result<()> {
         println!(
             "{}",
             crate::rune_ui::deep_link::labs_link(
-                crate::rune_ui::story_link::scheme(),
+                crate::rune_ui::deep_link::scheme(),
                 resolve(feature, Feature::shipped)?
             )
         );
@@ -62,6 +62,10 @@ pub fn run(command: Option<&LabsCommand>) -> Result<()> {
         return Ok(());
     }
     let feature = resolve(name, Feature::shipped)?;
+    if let Some(message) = dev_companion_redirect(feature) {
+        println!("{message}");
+        return Ok(());
+    }
     if let Some(lock) = feature.managed() {
         return Err(eyre!(lock.refusal()));
     }
@@ -105,6 +109,24 @@ pub fn run(command: Option<&LabsCommand>) -> Result<()> {
     Ok(())
 }
 
+/// Dev builds fold Unified capture and Auto-close screenshot cards into the
+/// Screenshots card, so `hex labs on|off` points to where their settings live
+/// instead of writing a switch the dev build ignores.
+fn dev_companion_redirect(feature: Feature) -> Option<&'static str> {
+    if feature.card_owner() != Feature::Screenshots {
+        return None;
+    }
+    match feature {
+        Feature::UnifiedCapture => Some(
+            "Unified capture is built into Screenshots in dev builds. Use `hex labs on screenshots` or `hex labs off screenshots`.",
+        ),
+        Feature::ScreenshotAutoClose => Some(
+            "Auto-close screenshot cards is inside Screenshots in dev builds. Use `hex settings set screenshots.auto_close true` or `hex settings set screenshots.auto_close false`.",
+        ),
+        _ => None,
+    }
+}
+
 /// Says why a lab just turned on can't work in this session (Labs › Live
 /// typing on a compositor that offers no input method).
 fn announce_note(feature: Feature, on: bool) {
@@ -137,7 +159,11 @@ fn live_typing_note() -> Option<&'static str> {
 
 /// The feature `name` names, if this OS has it and `reaches` admits it.
 /// Features that left Labs: `hex labs` still knows their names.
-const GRADUATED: [(&str, &str); 24] = [
+const GRADUATED: [(&str, &str); 42] = [
+    (
+        "meetings",
+        "meetings graduated: turn on Meetings in the Meetings pane, or hex settings set meetings.enabled true",
+    ),
     (
         "custom-models",
         "custom-models graduated: adding a model file and models found on this computer are always on now",
@@ -184,7 +210,7 @@ const GRADUATED: [(&str, &str); 24] = [
     ),
     (
         "stop-when-call-ends",
-        "stop-when-call-ends moved: turn on Stop when the call ends in Meetings › Settings › Detected calls, or hex settings set meetings.stop_when_call_ends true",
+        "stop-when-call-ends moved: turn on Stop when the call ends in Meetings › Settings › Calls, or hex settings set meetings.stop_when_call_ends true",
     ),
     (
         "meeting-descriptive-filenames",
@@ -234,6 +260,74 @@ const GRADUATED: [(&str, &str); 24] = [
         "api-browser-access",
         "api-browser-access was removed: the local API no longer allows cross-origin browser requests",
     ),
+    (
+        "dictate-while-annotating",
+        "dictate-while-annotating graduated: the dictation shortcut always dictates while an Annotate capture records now",
+    ),
+    (
+        "playground",
+        "playground was removed: use `hex app -- --list-scenes` and `--snap` for headless scene renders",
+    ),
+    (
+        "clean-up-what-i-say",
+        "clean-up-what-i-say graduated: Clean up what I say is on by default in Output, or hex settings set clean_up_what_i_say false",
+    ),
+    (
+        "clean-up-what-i-say-v2",
+        "clean-up-what-i-say-v2 graduated: Clean up what I say is on by default in Output, or hex settings set clean_up_what_i_say false",
+    ),
+    (
+        "screen-vocabulary",
+        "screen-vocabulary graduated: Words on screen is on by default in General › Advanced › Dictation on macOS, or hex settings set screen_vocabulary false",
+    ),
+    (
+        "learn-from-corrections",
+        "learn-from-corrections graduated: Learn from corrections is on by default in General › Advanced › Dictation on macOS, or hex settings set learn_from_corrections false",
+    ),
+    (
+        "speaker-names",
+        "speaker-names graduated: Speaker names is on by default in Meetings › Settings on macOS and Windows, or hex settings set meetings.speaker_names false",
+    ),
+    (
+        "live-chapters",
+        "live-chapters graduated: Live chapters is on by default in Meetings › Settings, or hex settings set meetings.live_chapters false",
+    ),
+    (
+        "transcript-edits",
+        "transcript-edits graduated: Select lines is always available on finished transcripts in Meetings now",
+    ),
+    (
+        "meeting-import",
+        "meeting-import graduated: Import audio… is always available in Meetings on macOS now",
+    ),
+    (
+        "failure-notices",
+        "failure-notices graduated: Failure notices are always on now, and a failed dictation says why beside the HUD",
+    ),
+    (
+        "confirm-long-cancels",
+        "confirm-long-cancels graduated: once a dictation has recorded for 5 seconds, cancelling takes two presses",
+    ),
+    (
+        "meeting-indicator-display",
+        "meeting-indicator-display graduated: a meeting capsule can be thrown to any display on macOS and Windows",
+    ),
+    (
+        "calendar-select-all",
+        "calendar-select-all graduated: Select all and Deselect all are in the Calendars menu in Meetings › Settings on macOS",
+    ),
+    (
+        "paste-last-picker",
+        "paste-last-picker graduated: on macOS, tap Paste Last for the newest dictation or annotation, or hold it to pick another",
+    ),
+    (
+        "sidebar-search",
+        "sidebar-search moved into new-settings-window: turn on New settings window, or hex labs on new-settings-window",
+    ),
+    (
+        "settings-rows",
+        "settings-rows is called new-settings-window now: hex labs on new-settings-window",
+    ),
 ];
 
 pub(super) fn resolve(name: &str, reaches: impl Fn(Feature) -> bool + Copy) -> Result<Feature> {
@@ -246,6 +340,7 @@ pub(super) fn resolve(name: &str, reaches: impl Fn(Feature) -> bool + Copy) -> R
             eyre!(
                 "unknown Labs feature {name:?}; this Hex has: {}",
                 Feature::available_where(reaches)
+                    .filter(|feature| feature.card_owner() == *feature)
                     .map(Feature::name)
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -254,12 +349,13 @@ pub(super) fn resolve(name: &str, reaches: impl Fn(Feature) -> bool + Copy) -> R
 }
 
 fn list(settings: &AppSettings) -> String {
-    let width = Feature::available()
+    let cards = || Feature::available().filter(|feature| feature.card_owner() == *feature);
+    let width = cards()
         .map(|feature| feature.name().len())
         .max()
         .unwrap_or_default();
     let mut out = String::new();
-    for feature in Feature::available() {
+    for feature in cards() {
         let on = feature.on(settings)
             || (feature == Feature::VoiceFilter
                 && crate::audio::hex_microphone::driver_bundle_installed());
@@ -279,7 +375,11 @@ fn list(settings: &AppSettings) -> String {
                 "off"
             },
             feature.audience().name(),
-            feature.description(),
+            if feature == Feature::Screenshots && Feature::UnifiedCapture.card_owner() == feature {
+                "Use unified capture for screenshots and recordings. Cards close after 30 seconds; set screenshots.auto_close off to keep them"
+            } else {
+                feature.description()
+            },
             feature.settings_key(),
         ));
     }
@@ -290,4 +390,41 @@ fn list(settings: &AppSettings) -> String {
 pub fn run_retired_experiments() -> Result<()> {
     println!("Experiments are now Labs: hex labs, hex labs on|off <feature>");
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn companion_screenshot_labs_redirect_in_dev_and_use_their_own_switch_in_stable() {
+    assert!(dev_companion_redirect(Feature::Screenshots).is_none());
+    assert!(
+        dev_companion_redirect(Feature::ScreenshotAutoClose)
+            .is_some_and(|message| message.contains("screenshots.auto_close"))
+    );
+    assert!(dev_companion_redirect(Feature::UnifiedCapture).is_some());
+    {
+        let _stable = crate::dev_build::pretend_stable();
+        assert!(dev_companion_redirect(Feature::ScreenshotAutoClose).is_none());
+        assert!(dev_companion_redirect(Feature::UnifiedCapture).is_none());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn only_dev_lists_screenshot_controls_as_one_lab() {
+    let settings = AppSettings::default();
+    let dev = list(&settings);
+    let _stable = crate::dev_build::pretend_stable();
+    let stable = list(&settings);
+    for feature in [
+        Feature::Screenshots,
+        Feature::UnifiedCapture,
+        Feature::ScreenshotAutoClose,
+    ] {
+        let listed = |text: &str| {
+            text.lines()
+                .any(|line| line.split_whitespace().next() == Some(feature.name()))
+        };
+        assert!(listed(&stable), "{}", feature.name());
+        assert_eq!(listed(&dev), feature == Feature::Screenshots);
+    }
 }

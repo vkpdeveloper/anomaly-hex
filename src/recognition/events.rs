@@ -37,13 +37,17 @@ pub(super) fn handle_dictation_event(
                 | TranscriptionTarget::CopyOnlyPaste
                 | TranscriptionTarget::RawCopyOnlyPaste
                 | TranscriptionTarget::RawPaste => DictationPhase::Pasted,
-                TranscriptionTarget::Print | TranscriptionTarget::RawPrint => {
-                    DictationPhase::Printed
-                }
+                TranscriptionTarget::Print
+                | TranscriptionTarget::RawPrint
+                | TranscriptionTarget::Translate => DictationPhase::Printed,
                 TranscriptionTarget::Service => return Ok(()),
             };
             feedback::play(Tone::DictationDone);
-            events.processed_dictation(phase, text, processing)?;
+            if matches!(target, TranscriptionTarget::Translate) {
+                events.dictation(phase, "")?;
+            } else {
+                events.processed_dictation(phase, text, processing)?;
+            }
             indicator.send(DictationIndicatorEvent::JobCompleted {
                 job_id: job_id.value(),
             });
@@ -85,7 +89,6 @@ pub(super) fn handle_dictation_event(
         } => {
             let phase = match kind {
                 PasteKind::LastTranscript => DictationPhase::Repasted,
-                PasteKind::MeetingDelta => DictationPhase::MeetingPasted,
             };
             events.dictation(phase, text)?;
         }
@@ -93,6 +96,14 @@ pub(super) fn handle_dictation_event(
             result: Err(error), ..
         } => {
             feedback::play(Tone::Error);
+            if crate::paste::refused_by_macos(&error) {
+                // The same notice a refused dictation paste shows: Paste Last
+                // has no job, so it goes out as a capture-level failure. Other
+                // Paste Last failures keep the tone and the log alone.
+                indicator.send(DictationIndicatorEvent::Failed {
+                    message: Some(error.clone()),
+                });
+            }
             events.dictation(DictationPhase::Failed(error), "")?;
         }
     }

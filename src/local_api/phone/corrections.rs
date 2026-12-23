@@ -2,7 +2,7 @@
 //! (`POST /phone/v1/corrections`): the text around the insertion as the
 //! phone dictated it, the dictated words, and the same field after the
 //! person edited it. The computer decides which words the fix taught with
-//! the same rule as Labs › Learn from corrections on macOS
+//! the same rule as Learn from corrections on macOS
 //! (`correction_terms::learned_terms`) and adds them to Vocabulary, so its
 //! next dictation, and the phone's next `GET /phone/v1/words`, know them.
 //!
@@ -65,7 +65,9 @@ pub(super) fn learn(body: &[u8], save: impl FnOnce(&[String]) -> Vec<String>) ->
 
 /// [`learn`], saving into the settings in the data folder.
 pub(super) fn learn_and_save(body: &[u8]) -> Option<Learned> {
-    learn(body, crate::dictation::correction_watch::save)
+    learn(body, |terms| {
+        crate::dictation::correction_watch::save(terms, &[]).0
+    })
 }
 
 #[cfg(test)]

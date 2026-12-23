@@ -4,13 +4,16 @@
 //! has one). Small BGRA copies made the same way are the keyframe candidates.
 //!
 //! Decoding (`frames`, `probe`, `export_audio`) goes through the Media Foundation source reader.
+//! Of those, only `frames` can decode on the GPU (`media_decode`), and only for full-size
+//! keyframes at several times; it decodes again in software if that fails.
 
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -58,7 +61,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::{GUID, HSTRING, Interface};
 
 use crate::capture::{
@@ -72,14 +75,33 @@ use crate::model::{CaptureMode, RgbaFrame, TargetInfo};
 const MAX_FPS: u32 = 30;
 const FRAME_100NS: i64 = 10_000_000 / MAX_FPS as i64;
 
+/// Per-thread WinRT MTA guard so `RoInitialize` is called at most once per
+/// thread and balanced with `RoUninitialize` on thread exit (no refcount leak).
+struct WinRtThreadGuard(bool);
+
+impl Drop for WinRtThreadGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                RoUninitialize();
+            }
+        }
+    }
+}
+
+thread_local! {
+    static WINRT_THREAD: WinRtThreadGuard = {
+        let ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+        WinRtThreadGuard(ok)
+    };
+}
+
 fn media_startup() {
+    WINRT_THREAD.with(|_| {});
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
         let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
     });
-    // Each thread that uses COM joins the multithreaded apartment.
-    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
 }
 
 fn pack(hi: u32, lo: u32) -> u64 {
@@ -192,6 +214,7 @@ struct Scaler {
     output: ID3D11Texture2D,
     output_view: ID3D11VideoProcessorOutputView,
     staging: ID3D11Texture2D,
+    input: (u32, u32),
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -258,10 +281,18 @@ impl Scaler {
             output,
             output_view: output_view.context("output view")?,
             staging,
+            input,
             width,
             height,
             format,
         })
+    }
+
+    fn ensure_input(&mut self, gpu: &Gpu, input: (u32, u32)) -> Result<()> {
+        if self.input != input {
+            *self = Self::new(gpu, input, self.width, self.height, self.format)?;
+        }
+        Ok(())
     }
 
     /// Draws `source` (the `crop` of `input`) into the output, and copies it to the CPU.
@@ -428,7 +459,7 @@ fn capture_source(target: &TargetInfo) -> Result<Source> {
     if target.mode == CaptureMode::Window
         && let Some(id) = target.window_id
     {
-        let hwnd = super::hwnd(id as i32 as isize);
+        let hwnd = super::hwnd(id as usize as isize);
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }?;
         return Ok(Source { item, crop: None });
     }
@@ -456,8 +487,8 @@ struct Recorder {
     _session: GraphicsCaptureSession,
     source: Source,
     pool_size: SizeInt32,
-    /// The newest frame, copied out of the frame pool (which recycles its textures).
-    latest: Option<(ID3D11Texture2D, (u32, u32), i64)>,
+    /// The newest frame copied out of the frame pool: `(texture, tex_size, content_size, qpc_100ns)`.
+    latest: Option<(ID3D11Texture2D, (u32, u32), (u32, u32), i64)>,
     encoded: Option<i64>,
     video: Option<(Scaler, Encoder)>,
     candidates: Scaler,
@@ -475,6 +506,13 @@ impl Recorder {
             2,
             pool_size,
         )?;
+        // Unpark the sampler thread as soon as WGC delivers a frame instead of
+        // polling with an 8 ms sleep that quantizes to 15.625 ms (~21 fps cap).
+        let sampler_thread = std::thread::current();
+        let _ = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
+            sampler_thread.unpark();
+            Ok(())
+        }));
         let session = pool.CreateCaptureSession(&source.item)?;
         let _ = session.SetIsCursorCaptureEnabled(true);
         // Windows 11 can drop the yellow capture border.
@@ -547,24 +585,25 @@ impl Recorder {
         let texture: ID3D11Texture2D = unsafe { access.GetInterface() }?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
+        let tex_size = (desc.Width.max(1), desc.Height.max(1));
         let size = (
-            (content.Width.max(1) as u32).min(desc.Width),
-            (content.Height.max(1) as u32).min(desc.Height),
+            (content.Width.max(1) as u32).min(tex_size.0),
+            (content.Height.max(1) as u32).min(tex_size.1),
         );
         let reuse = self
             .latest
             .as_ref()
-            .filter(|(_, s, _)| *s == (desc.Width, desc.Height))
-            .map(|(t, _, _)| t.clone());
+            .filter(|(_, ts, _, _)| *ts == tex_size)
+            .map(|(t, _, _, _)| t.clone());
         let copy = match reuse {
             Some(copy) => copy,
             None => self
                 .gpu
-                .texture(desc.Width, desc.Height, DXGI_FORMAT_B8G8R8A8_UNORM, false)?,
+                .texture(tex_size.0, tex_size.1, DXGI_FORMAT_B8G8R8A8_UNORM, false)?,
         };
         unsafe { self.gpu.context.CopyResource(&copy, &texture) };
         // Only the frame's content area is the window (a resized window leaves padding).
-        self.latest = Some((copy, size, time));
+        self.latest = Some((copy, tex_size, size, time));
         drop(frame);
         if content.Width != self.pool_size.Width || content.Height != self.pool_size.Height {
             self.pool_size = content;
@@ -580,7 +619,7 @@ impl Recorder {
 
     /// Encodes the newest frame if it is new and the frame rate allows.
     fn encode(&mut self, force_at: Option<i64>) -> Result<()> {
-        let Some((texture, size, time)) = self.latest.clone() else {
+        let Some((texture, tex_size, size, time)) = self.latest.clone() else {
             return Ok(());
         };
         let time = force_at.unwrap_or(time);
@@ -595,17 +634,19 @@ impl Recorder {
         let Some((scaler, encoder)) = self.video.as_mut() else {
             return Ok(());
         };
+        scaler.ensure_input(&self.gpu, tex_size)?;
         let nv12 = scaler.run(&self.gpu, &texture, crop)?;
         encoder.write(&nv12, time)?;
         self.encoded = Some(time);
         Ok(())
     }
 
-    fn candidate(&self, t_ms: u64) -> Result<Option<RgbaFrame>> {
-        let Some((texture, size, _)) = self.latest.as_ref() else {
+    fn candidate(&mut self, t_ms: u64) -> Result<Option<RgbaFrame>> {
+        let Some((texture, tex_size, size, _)) = self.latest.clone() else {
             return Ok(None);
         };
-        let rgba = self.candidates.run(&self.gpu, texture, self.crop(*size))?;
+        self.candidates.ensure_input(&self.gpu, tex_size)?;
+        let rgba = self.candidates.run(&self.gpu, &texture, self.crop(size))?;
         Ok(Some(RgbaFrame::new(
             t_ms,
             self.candidates.width,
@@ -649,9 +690,18 @@ pub(crate) fn run_sampler(sampler: Sampler) -> Option<PathBuf> {
         stopping,
         urgent,
         frames,
+        failure,
         video_offset_ms,
         ..
     } = sampler;
+    let record_failure = |message: String| {
+        let mut slot = failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(message);
+        }
+    };
     let long_edge = if target.mode == CaptureMode::Display {
         2560.0
     } else {
@@ -660,7 +710,9 @@ pub(crate) fn run_sampler(sampler: Sampler) -> Option<PathBuf> {
     let mut recorder = match Recorder::new(&target, video_output_path.as_deref(), long_edge) {
         Ok(recorder) => Some(recorder),
         Err(error) => {
-            scrawl_log(format!("Screen capture failed to start: {error:#}"));
+            let msg = format!("{error:#}");
+            scrawl_log(format!("Screen capture failed to start: {msg}"));
+            record_failure(msg);
             None
         }
     };
@@ -691,7 +743,11 @@ pub(crate) fn run_sampler(sampler: Sampler) -> Option<PathBuf> {
                 r.encode(None)
             });
             if let Err(error) = step {
-                scrawl_log(format!("Recording frame failed: {error:#}"));
+                let msg = format!("{error:#}");
+                scrawl_log(format!("Recording frame failed: {msg}"));
+                if r.encoded.is_none() {
+                    record_failure(msg);
+                }
                 failed = true;
             }
         }
@@ -705,7 +761,7 @@ pub(crate) fn run_sampler(sampler: Sampler) -> Option<PathBuf> {
             let t_ms = started_at.elapsed().as_millis() as u64;
             // No frame rather than a made-up one, which agents would take for the screen.
             if let Some(frame) = recorder
-                .as_ref()
+                .as_mut()
                 .and_then(|r| r.candidate(t_ms).ok().flatten())
             {
                 frames
@@ -714,7 +770,10 @@ pub(crate) fn run_sampler(sampler: Sampler) -> Option<PathBuf> {
                     .push(frame, is_urgent);
             }
         }
-        std::thread::park_timeout(Duration::from_millis(8));
+        let wait = interval.saturating_sub(last_sample.elapsed());
+        if !wait.is_zero() {
+            std::thread::park_timeout(wait);
+        }
     }
     let recorder = recorder?;
     let mut recorder = recorder;
@@ -723,11 +782,16 @@ pub(crate) fn run_sampler(sampler: Sampler) -> Option<PathBuf> {
     let _ = recorder.encode(Some(qpc_100ns()));
     let Recorder { video, .. } = recorder;
     let (_, encoder) = video?;
-    encoder.first?;
+    if encoder.first.is_none() {
+        record_failure("the screen capture recorded no frames".into());
+        return None;
+    }
     match encoder.finish() {
         Ok(()) => video_output_path,
         Err(error) => {
-            scrawl_log(format!("Finishing the recording failed: {error:#}"));
+            let msg = format!("{error:#}");
+            scrawl_log(format!("Finishing the recording failed: {msg}"));
+            record_failure(msg);
             None
         }
     }
@@ -806,8 +870,13 @@ struct VideoReader {
 }
 
 impl VideoReader {
-    fn open(movie: &Path) -> Result<Self> {
-        let reader = reader(movie, true)?;
+    fn open(movie: &Path, hardware: bool) -> Result<Self> {
+        let reader = if hardware {
+            media_startup();
+            crate::win::media_decode::hardware_reader(movie)?
+        } else {
+            reader(movie, true)?
+        };
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         unsafe {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
@@ -818,6 +887,9 @@ impl VideoReader {
             wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
             reader.SetCurrentMediaType(stream, None, &wanted)?;
+        }
+        if hardware {
+            crate::win::media_decode::keep_source_frame_times(&reader, stream)?;
         }
         let current = unsafe { reader.GetCurrentMediaType(stream) }?;
         let (width, height) = unpack(unsafe { current.GetUINT64(&MF_MT_FRAME_SIZE) }?);
@@ -1034,7 +1106,35 @@ fn shrink_to_edge(frame: Decoded, max_edge: u32) -> Decoded {
 }
 
 pub fn frames(movie: &Path, times: FrameTimes, max_edge: u32) -> Result<Vec<RgbaFrame>> {
-    let video = VideoReader::open(movie)?;
+    // Only full-size keyframes at several times are measured to be faster on the GPU; small
+    // frames, single frames and dense sampling stay on the software decoder.
+    if let FrameTimes::At(at) = times
+        && at.len() > 1
+        && max_edge == 0
+    {
+        match frames_with(movie, &times, max_edge, true) {
+            Ok(frames) if frames.len() == at.len() => return Ok(frames),
+            Ok(frames) => scrawl_log(format!(
+                "Hardware video decoding returned {} of {} frames, decoding in software",
+                frames.len(),
+                at.len()
+            )),
+            Err(error) => scrawl_log(format!(
+                "Hardware video decoding failed, decoding in software: {}",
+                error.root_cause()
+            )),
+        }
+    }
+    frames_with(movie, &times, max_edge, false)
+}
+
+fn frames_with(
+    movie: &Path,
+    times: &FrameTimes,
+    max_edge: u32,
+    hardware: bool,
+) -> Result<Vec<RgbaFrame>> {
+    let video = VideoReader::open(movie, hardware)?;
     let (requested, sampled): (Vec<u64>, bool) = match times {
         FrameTimes::At(times) => {
             if times.is_empty() {
@@ -1044,7 +1144,7 @@ pub fn frames(movie: &Path, times: FrameTimes, max_edge: u32) -> Result<Vec<Rgba
         }
         FrameTimes::Every(ms) => (
             (0..video.duration_ms.max(1))
-                .step_by(ms.max(1) as usize)
+                .step_by((*ms).max(1) as usize)
                 .collect(),
             true,
         ),
@@ -1081,10 +1181,6 @@ pub fn frames(movie: &Path, times: FrameTimes, max_edge: u32) -> Result<Vec<Rgba
         return Ok(reordered);
     }
     Ok(out)
-}
-
-pub fn shrink(_movie: &Path, _out: &Path, _max_edge: u32) -> Result<crate::retention::Shrunk> {
-    bail!("Only cabled-iPhone recordings (macOS) are re-encoded")
 }
 
 /// The movie's first audio track as 16 kHz mono WAV, starting at the movie's start.

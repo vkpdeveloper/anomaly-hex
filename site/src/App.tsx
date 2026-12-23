@@ -1,8 +1,8 @@
 import { useLayoutEffect, useRef, useState } from "react"
-import Download, { OS_KEY_LEGENDS, OS_NAMES, OS_SHORTCUTS, PLATFORM_NAMES, SHORTCUTS, osOf, type Os } from "./Download"
+import Below from "./Below"
+import Download, { OS_KEY_LEGENDS, OS_NAMES, OS_SHORTCUTS, osOf, type Os } from "./Download"
 import { guessPlatform, refinePlatform, type Platform } from "./platform"
 import { OptionKey, SoundToggle, useShout } from "./Shout"
-import signature from "./footer-signature.svg"
 
 function HexMark() {
   return (
@@ -42,8 +42,6 @@ export default function App() {
   // the hero to that OS, until then it follows the detected platform.
   const [chosenOs, setChosenOs] = useState<Os>()
   const os = chosenOs ?? osOf(platform)
-  const shortcut = chosenOs ? OS_SHORTCUTS[chosenOs] : SHORTCUTS[platform]
-  const osName = chosenOs ? OS_NAMES[chosenOs] : PLATFORM_NAMES[platform]
 
   const root = useRef<HTMLElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -61,6 +59,12 @@ export default function App() {
           </a>
           <div className="header__tools" data-avoid>
             {shout.phase === "started" && <SoundToggle muted={shout.muted} onToggle={shout.toggleMuted} />}
+            <a className="header__link" href={`${import.meta.env.BASE_URL}meetings/`}>
+              Meetings
+            </a>
+            <a className="header__link" href={`${import.meta.env.BASE_URL}annotate/`}>
+              Annotate
+            </a>
             <a className="header__github" href="https://github.com/anomalyco/hex">
               <GitHubMark />
               <span>GitHub</span>
@@ -94,23 +98,23 @@ export default function App() {
                 appears.
               </span>
             </h1>
-            <p>
-              Local voice dictation for {osName}. Hold {shortcut}, say what you mean, and
-              Hex pastes it where you are.
+            <p className="hero__device">
+              {os === "mobile"
+                ? "Local voice dictation for iOS and Android. Dictate right inside the keyboard, in any app, on your phone."
+                : `Local voice dictation for ${OS_NAMES[os]}. Hold ${OS_SHORTCUTS[os]}, say what you mean, and Hex pastes it where you are.`}
+            </p>
+            {/* Scripts off: the line above is only the page's first guess, so name
+                every platform; index.html's <noscript> stylesheet swaps them. */}
+            <p className="hero__any">
+              Local voice dictation for Mac, Windows, Linux, iOS, and Android. Hold your
+              shortcut or dictate from your phone&apos;s keyboard, and Hex types what you said.
             </p>
           </div>
 
           <Download platform={platform} os={os} onChooseOs={setChosenOs} />
         </section>
       </main>
-      <footer className="site-footer">
-        <div className="copyright">
-          <img src={signature} alt="" aria-hidden="true" width={163} height={64} />
-          <p>
-            ©2026 <a href="https://anoma.ly">Anomaly</a>. All rights reserved.
-          </p>
-        </div>
-      </footer>
+      <Below />
     </>
   )
 }

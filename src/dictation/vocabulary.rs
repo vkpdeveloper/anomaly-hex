@@ -28,7 +28,7 @@ pub(crate) const MAX_SOUNDS_LIKE: usize = 16;
 /// Most terms one transcription is biased toward, first in list order: the
 /// engine's own cap (`k_vocab_max_terms` in transcribe.cpp), which keeps the
 /// biasing a bounded cost per decode.
-const MAX_BIASED_TERMS: usize = 64;
+const MAX_BIASED_TERMS: usize = 128;
 /// Read limit for settings.json when reading it without loading `AppSettings`.
 const SETTINGS_READ_LIMIT: u64 = 4 * 1024 * 1024;
 
@@ -84,8 +84,7 @@ pub(crate) fn serialize_saved<S: serde::Serializer>(
 }
 
 /// How readily transcription swaps heard words for a vocabulary term that
-/// sounds like them. Measured on real recordings in
-/// `docs/research/vocabulary-boost-results.md`.
+/// sounds like them.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VocabularyBoost {
@@ -105,8 +104,8 @@ impl VocabularyBoost {
     fn nats(self) -> f32 {
         match self {
             Self::Off => 0.0,
-            Self::Light => 2.0,
-            Self::Normal => 2.5,
+            Self::Light => 1.0,
+            Self::Normal => 1.5,
             Self::Strong => 4.0,
         }
     }
@@ -130,6 +129,9 @@ thread_local! {
     /// Labs › Words on screen's terms for the capture this thread is
     /// transcribing, set by [`for_capture`]; empty for a job that has none.
     static SCREEN_TERMS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Labs › Local OCR's text for the capture this thread is transcribing,
+    /// set by [`for_capture_prompt`]; never shared with another job.
+    static CAPTURE_PROMPT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Records the focused app and page, so the next dictation's transcription
@@ -155,6 +157,12 @@ pub(crate) fn for_dictation<R>(work: impl FnOnce() -> R) -> R {
     work()
 }
 
+/// Whether this thread is transcribing a dictation ([`for_dictation`]), so
+/// Labs › Only my languages limits its runs and leaves other audio alone.
+pub(crate) fn dictating() -> bool {
+    DICTATING.with(Cell::get)
+}
+
 /// Runs one dictation's inference with the terms Labs › Words on screen
 /// read from its window. The terms belong to that run alone: a nested run
 /// restores the outside value, and a job with none clears it, so a meeting or
@@ -172,11 +180,60 @@ pub(crate) fn for_capture<R>(terms: &[String], work: impl FnOnce() -> R) -> R {
     work()
 }
 
-/// The focused mode's own terms first, so the bias cap keeps them, then the
-/// shared list, then the terms this capture read from its window, each term
-/// once. Screen terms are lowest priority because they change with every
-/// window, and only a dictation hears them.
+/// Runs one dictation's inference with this capture's local OCR text as
+/// prompt context. The text belongs to that run alone and restores on exit,
+/// like [`for_capture`].
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(crate) fn for_capture_prompt<R>(prompt: Option<&str>, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPTURE_PROMPT.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let cleaned = prompt
+        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|text| !text.is_empty());
+    let previous = CAPTURE_PROMPT.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), cleaned));
+    let _restore = Restore(previous);
+    work()
+}
+
+fn capture_prompt() -> Option<String> {
+    CAPTURE_PROMPT.with(|slot| slot.borrow().clone())
+}
+
+/// Whether the selected dictation model reads a prompt/context slot today:
+/// Whisper and Qwen3-ASR (`VocabularyUse::Prompt`). Parakeet biases terms
+/// only and other models ignore prompts, so local OCR starts only for these.
+pub(crate) fn uses_ocr_prompt() -> bool {
+    let (_, selection) = crate::app_settings::transcription_selection();
+    uses_ocr_prompt_for(selection.model)
+}
+
+pub(crate) fn uses_ocr_prompt_for(
+    model: crate::transcription::models::TranscriptionModelId,
+) -> bool {
+    use crate::transcription::models::VocabularyUse;
+    crate::transcription::models::definition(model).vocabulary_use() == VocabularyUse::Prompt
+}
+
+/// Saved terms come first; unique screen terms follow. Each model applies its
+/// own term and character budget after this model-independent merge.
 fn transcription_entries() -> Vec<VocabularyEntry> {
+    let shared = saved_transcription_entries();
+    if !DICTATING.with(Cell::get) {
+        return shared;
+    }
+    SCREEN_TERMS.with(|terms| prioritize_screen(&shared, &terms.borrow()))
+}
+
+/// The saved list, after a dictation's focused mode's own terms: what
+/// [`transcription_entries`] hears with before screen terms join it.
+fn saved_transcription_entries() -> Vec<VocabularyEntry> {
     let shared = entries();
     if !DICTATING.with(Cell::get) {
         return shared;
@@ -196,23 +253,31 @@ fn transcription_entries() -> Vec<VocabularyEntry> {
     };
     #[cfg(not(target_os = "macos"))]
     let _ = focused;
-    let screen = SCREEN_TERMS.with(|terms| screen_entries(&terms.borrow()));
-    if screen.is_empty() {
-        return shared;
-    }
-    merged(&shared, &screen)
+    shared
 }
 
-/// Labs › Words on screen's terms as entries with no "sounds like"
-/// spellings.
-fn screen_entries(terms: &[String]) -> Vec<VocabularyEntry> {
-    terms
+/// Saved and mode vocabulary owns the first slots. Screen terms use only
+/// remaining capacity, never displacing a saved spelling or pronunciation.
+pub(crate) fn prioritize_screen(
+    base: &[VocabularyEntry],
+    screen_terms: &[String],
+) -> Vec<VocabularyEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<_> = base
         .iter()
-        .map(|term| VocabularyEntry {
-            term: term.clone(),
-            sounds_like: Vec::new(),
-        })
-        .collect()
+        .filter(|entry| seen.insert(entry.term.to_lowercase()))
+        .cloned()
+        .collect();
+    for raw in screen_terms {
+        let term = clean(raw);
+        if !term.is_empty() && seen.insert(term.to_lowercase()) {
+            out.push(VocabularyEntry {
+                term,
+                sounds_like: Vec::new(),
+            });
+        }
+    }
+    out
 }
 
 /// `first`, then the entries of `then` whose term `first` lacks, in any case.
@@ -250,8 +315,24 @@ pub fn entries() -> Vec<VocabularyEntry> {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn uses_terms() -> bool {
     let (_, selection) = crate::app_settings::transcription_selection();
-    let definition = crate::transcription::models::definition(selection.model);
+    uses_terms_for(selection.model)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn uses_terms_for(model: crate::transcription::models::TranscriptionModelId) -> bool {
+    let definition = crate::transcription::models::definition(model);
     terms_used(
+        definition.vocabulary_use(),
+        VocabularyBoost::from_index(BOOST.load(Ordering::Relaxed)),
+    )
+}
+
+/// Whether a live stream of `model` compiles and rescores vocabulary terms
+/// passed at stream begin (`gguf_session::with_vocabulary` applies
+/// `VocabularySlot::Bias` to streams, never `Prompt` or `Terms`).
+pub(crate) fn streams_terms_for(model: crate::transcription::models::TranscriptionModelId) -> bool {
+    let definition = crate::transcription::models::definition(model);
+    stream_terms_used(
         definition.vocabulary_use(),
         VocabularyBoost::from_index(BOOST.load(Ordering::Relaxed)),
     )
@@ -269,6 +350,14 @@ fn terms_used(
     }
 }
 
+fn stream_terms_used(
+    vocabulary_use: crate::transcription::models::VocabularyUse,
+    boost: VocabularyBoost,
+) -> bool {
+    vocabulary_use == crate::transcription::models::VocabularyUse::Bias
+        && boost != VocabularyBoost::Off
+}
+
 /// The terms and options a Parakeet run biases its transcript with, read
 /// at the start of each run and live stream so settings changes apply to the
 /// next one. `None` while the list is empty or the boost is off.
@@ -278,13 +367,26 @@ pub(crate) fn transcription_bias()
     if boost == VocabularyBoost::Off {
         return None;
     }
-    bias_for(&transcription_entries(), boost)
+    let entries = transcription_entries();
+    if DICTATING.with(Cell::get) {
+        SCREEN_TERMS.with(|screen| bias_for_with_screen(&entries, &screen.borrow(), boost))
+    } else {
+        bias_for(&entries, boost)
+    }
 }
 
 /// The bias these entries produce, without the Labs switch and globals
 /// [`transcription_bias`] reads first.
 pub(crate) fn bias_for(
     entries: &[VocabularyEntry],
+    boost: VocabularyBoost,
+) -> Option<(Vec<String>, transcribe_cpp::ParakeetVocabularyOptions)> {
+    bias_for_with_screen(entries, &[], boost)
+}
+
+fn bias_for_with_screen(
+    entries: &[VocabularyEntry],
+    screen_terms: &[String],
     boost: VocabularyBoost,
 ) -> Option<(Vec<String>, transcribe_cpp::ParakeetVocabularyOptions)> {
     let entries = &entries[..entries.len().min(MAX_BIASED_TERMS)];
@@ -301,11 +403,27 @@ pub(crate) fn bias_for(
                 .map(move |spelling| (index, spelling.clone()))
         })
         .collect();
+    let contextual_terms = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let on_screen = screen_terms
+                .iter()
+                .any(|term| term.eq_ignore_ascii_case(&entry.term));
+            let corroborated = if on_screen {
+                !crate::dictation::short_terms::is_short_english_stopword(&entry.term)
+            } else {
+                crate::dictation::short_terms::is_corroborated_short_identifier(&entry.term, false)
+            };
+            corroborated.then_some(index)
+        })
+        .collect();
     Some((
         entries.iter().map(|entry| entry.term.clone()).collect(),
         transcribe_cpp::ParakeetVocabularyOptions {
             boost: Some(boost.nats()),
             sounds_like,
+            contextual_terms,
         },
     ))
 }
@@ -400,12 +518,21 @@ fn spelling_is_usable(spelling: &str) -> bool {
         >= 2
 }
 
+/// Whether a model that takes no vocabulary (no prompt, term list, or bias)
+/// still has its listed "sounds like" spellings corrected after a whole-clip
+/// run: Labs › Misheard as for every model. Read per run, so the toggle
+/// applies from the next one.
+pub(crate) fn corrects_spellings_only() -> bool {
+    crate::labs::vocabulary_spellings()
+}
+
 /// Replaces each listed "sounds like" spelling in `transcript` with its term.
 /// Called after a whole-clip run whose model read the vocabulary as a prompt
-/// (Whisper, Qwen3-ASR). Parakeet's engine already swaps the exact spelling,
-/// and a model with no vocabulary slot never read the list, so neither is
-/// corrected here. The text and its segments get every spelling; the timed
-/// words get only single-word spellings and keep their times.
+/// (Whisper, Qwen3-ASR), or of a model that takes none with its Labs toggle
+/// on ([`corrects_spellings_only`]). Parakeet's engine already swaps the
+/// exact spelling, so it is not corrected here. The text and its segments get
+/// every spelling; the timed words get only single-word spellings and keep
+/// their times.
 pub(crate) fn correct_sounds_like(transcript: &mut transcribe_cpp::Transcript) {
     let Some(corrections) = sounds_like_corrections() else {
         return;
@@ -413,49 +540,191 @@ pub(crate) fn correct_sounds_like(transcript: &mut transcribe_cpp::Transcript) {
     correct(transcript, &corrections);
 }
 
-fn correct(transcript: &mut transcribe_cpp::Transcript, corrections: &SoundsLikeCorrections) {
-    transcript.text = corrections.phrases.replace(&transcript.text);
-    for segment in &mut transcript.segments {
-        segment.text = corrections.phrases.replace(&segment.text);
+/// [`correct_sounds_like`] for an Apple Speech transcript, which takes no
+/// vocabulary: corrected only with Labs › Misheard as for every model on.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn correct_spellings_only(
+    transcript: &mut crate::transcription::transcript::Transcript,
+) {
+    if !corrects_spellings_only() {
+        return;
     }
-    for word in &mut transcript.words {
-        word.text = corrections.words.replace(&word.text);
+    let Some(corrections) = sounds_like_corrections() else {
+        return;
+    };
+    correct_hex(transcript, &corrections);
+}
+
+/// Labs › Sound-alike vocabulary: the saved and mode terms (never screen
+/// terms, which nobody chose) a whole-clip transcript's names and split
+/// compounds are spelled as. `None` while the lab or the boost is off or the
+/// list is empty.
+fn sound_alike_terms() -> Option<Vec<String>> {
+    if !crate::labs::sound_alike_vocabulary()
+        || VocabularyBoost::from_index(BOOST.load(Ordering::Relaxed)) == VocabularyBoost::Off
+    {
+        return None;
+    }
+    let terms: Vec<String> = saved_transcription_entries()
+        .into_iter()
+        .map(|entry| entry.term)
+        .collect();
+    (!terms.is_empty()).then_some(terms)
+}
+
+/// Writes the vocabulary's spelling of each name and split compound a
+/// whole-clip transcript spelled another way ([`crate::dictation::sound_alike`]),
+/// after its model's own biasing and "sounds like" spellings. The text and
+/// its segments are corrected in context; each timed word alone, so it only
+/// takes a same-spelling name and keeps its times.
+pub(crate) fn correct_sound_alikes(transcript: &mut transcribe_cpp::Transcript, language: &str) {
+    let Some(terms) = sound_alike_terms() else {
+        return;
+    };
+    let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+    sound_alike_texts(
+        &terms,
+        language,
+        &mut transcript.text,
+        transcript
+            .segments
+            .iter_mut()
+            .map(|segment| &mut segment.text),
+        transcript.words.iter_mut().map(|word| &mut word.text),
+    );
+}
+
+/// [`correct_sound_alikes`] for an Apple Speech transcript.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn correct_sound_alikes_in(
+    transcript: &mut crate::transcription::transcript::Transcript,
+    language: &str,
+) {
+    let Some(terms) = sound_alike_terms() else {
+        return;
+    };
+    let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+    sound_alike_texts(
+        &terms,
+        language,
+        &mut transcript.text,
+        transcript
+            .segments
+            .iter_mut()
+            .map(|segment| &mut segment.text),
+        transcript.words.iter_mut().map(|word| &mut word.text),
+    );
+}
+
+fn sound_alike_texts<'a>(
+    terms: &[&str],
+    language: &str,
+    text: &'a mut String,
+    segments: impl Iterator<Item = &'a mut String>,
+    words: impl Iterator<Item = &'a mut String>,
+) {
+    // Prepared on the first nonempty field and shared by the rest, since a
+    // long saved list costs far more to prepare than one timed word to check.
+    let mut matcher = None;
+    for part in std::iter::once(text).chain(segments).chain(words) {
+        if part.is_empty() {
+            continue;
+        }
+        let matcher = matcher
+            .get_or_insert_with(|| crate::dictation::sound_alike::Matcher::new(terms, language));
+        *part = matcher.apply(part);
     }
 }
 
-/// How much of the vocabulary a context prompt carries, in characters, for a
-/// model of this architecture; `None` for one without a prompt. Whisper's
-/// prompt slot holds 223 tokens and its engine trims an overlong one from
-/// the front, dropping the first (most important) terms, so the list stays
-/// well inside it. Qwen3-ASR's system message has far more room; the bound
-/// keeps a long list from crowding out the audio or being echoed.
+fn correct_hex(
+    transcript: &mut crate::transcription::transcript::Transcript,
+    corrections: &SoundsLikeCorrections,
+) {
+    correct_texts(
+        &mut transcript.text,
+        transcript
+            .segments
+            .iter_mut()
+            .map(|segment| &mut segment.text),
+        transcript.words.iter_mut().map(|word| &mut word.text),
+        corrections,
+    );
+}
+
+fn correct(transcript: &mut transcribe_cpp::Transcript, corrections: &SoundsLikeCorrections) {
+    correct_texts(
+        &mut transcript.text,
+        transcript
+            .segments
+            .iter_mut()
+            .map(|segment| &mut segment.text),
+        transcript.words.iter_mut().map(|word| &mut word.text),
+        corrections,
+    );
+}
+
+fn correct_texts<'a>(
+    text: &mut String,
+    segments: impl Iterator<Item = &'a mut String>,
+    words: impl Iterator<Item = &'a mut String>,
+    corrections: &SoundsLikeCorrections,
+) {
+    *text = corrections.phrases.replace(text);
+    for segment in segments {
+        *segment = corrections.phrases.replace(segment);
+    }
+    for word in words {
+        *word = corrections.words.replace(word);
+    }
+}
+
+/// How much of the context prompt a model of this architecture reads, in
+/// characters; `None` for one without a prompt. Whisper and Qwen3-ASR share
+/// the same 500-character bound and the same prompt composition: saved
+/// terms first, then this capture's local OCR text.
 pub(crate) fn prompt_chars(architecture: &str) -> Option<usize> {
     match architecture {
-        "whisper" => Some(500),
-        "qwen3_asr" => Some(1_000),
+        "whisper" | "qwen3_asr" => Some(500),
         _ => None,
     }
 }
 
 /// How many of `entries`, first in list order, a model of this
 /// architecture reads: Parakeet's bias cap, or the terms that fit the
-/// prompt. The same budget [`transcription_bias`] and
-/// [`transcription_prompt`] apply.
+/// prompt slot for Whisper and Qwen3-ASR.
 pub(crate) fn terms_read(entries: &[VocabularyEntry], architecture: &str) -> usize {
-    if architecture == "parakeet" {
-        return entries.len().min(MAX_BIASED_TERMS);
+    match architecture {
+        "parakeet" => entries.len().min(MAX_BIASED_TERMS),
+        _ => prompt_chars(architecture).map_or(0, |max_chars| prompt_terms(entries, max_chars)),
     }
-    prompt_chars(architecture).map_or(0, |max_chars| prompt_terms(entries, max_chars))
 }
 
-/// The context prompt Whisper and Qwen3-ASR runs read: the first terms in
-/// list order, comma-separated so the echo filter can recognise the list,
-/// and as many as fit `max_chars`. The bias's term cap is Parakeet's and
-/// does not apply here; the character budget is the prompt's own limit.
-/// `None` while the list is empty. Read at the start of each run, like the
-/// bias.
+/// The context prompt Whisper and Qwen3-ASR read: saved terms in list order,
+/// comma-separated, followed by this capture's local OCR text. Both fit the
+/// same `max_chars` character budget; overflow keeps the earlier saved terms
+/// and drops the OCR tail (or later terms).
 pub(crate) fn transcription_prompt(max_chars: usize) -> Option<String> {
-    prompt_for(&transcription_entries(), max_chars)
+    let entries = transcription_entries();
+    let terms = prompt_for(&entries, max_chars);
+    compose_prompt(terms.as_deref(), capture_prompt().as_deref(), max_chars)
+}
+
+fn compose_prompt(terms: Option<&str>, ocr: Option<&str>, max_chars: usize) -> Option<String> {
+    let mut prompt = String::new();
+    if let Some(terms) = terms {
+        prompt.push_str(terms);
+    }
+    if let Some(ocr) = ocr {
+        if !prompt.is_empty() {
+            prompt.push(' ');
+        }
+        prompt.push_str(ocr);
+    }
+    if prompt.chars().count() > max_chars {
+        prompt = prompt.chars().take(max_chars).collect();
+    }
+    let prompt = prompt.trim_end().to_owned();
+    (!prompt.is_empty()).then_some(prompt)
 }
 
 fn prompt_for(entries: &[VocabularyEntry], max_chars: usize) -> Option<String> {
@@ -671,8 +940,7 @@ mod tests {
             vocabulary: Vec<VocabularyEntry>,
         }
         let file: File = serde_json::from_str(
-            r#"{"vocabulary": ["Rune", {"term": "OpenCode", "sounds_like": ["open code"]},
-                {"term": "Kaffar"}]}"#,
+            "{\"vocabulary\": [\"Rune\", {\"term\": \"OpenCode\", \"sounds_like\": [\"open code\"]}, {\"term\": \"Kaffar\"}]}",
         )
         .unwrap();
         assert_eq!(
@@ -722,16 +990,73 @@ mod tests {
     }
 
     #[test]
-    fn a_captures_screen_terms_come_last_and_leave_with_it() {
-        apply(&[entry("OpenCode", &[])], VocabularyBoost::Normal);
-        let terms = vec!["opencode".to_string(), "Qdrant".to_string()];
+    fn a_captures_screen_terms_follow_saved_terms_and_leave_with_it() {
+        apply(
+            &[entry("StaleTerm", &[]), entry("OpenCode", &["open code"])],
+            VocabularyBoost::Normal,
+        );
+        let terms = vec!["Qdrant".to_string(), "opencode".to_string()];
         let inside = for_dictation(|| for_capture(&terms, transcription_entries));
-        assert_eq!(inside, [entry("OpenCode", &[]), entry("Qdrant", &[])]);
+        assert_eq!(
+            inside,
+            [
+                entry("StaleTerm", &[]),
+                entry("OpenCode", &["open code"]),
+                entry("Qdrant", &[]),
+            ]
+        );
         // A later job, such as a local API request or a meeting, hears none.
         assert_eq!(
             for_dictation(transcription_entries),
-            [entry("OpenCode", &[])]
+            [entry("StaleTerm", &[]), entry("OpenCode", &["open code"])]
         );
+    }
+
+    #[test]
+    fn saved_terms_lead_the_shared_prompt_and_ocr_context_comes_after() {
+        let saved = vec![
+            entry("Hex", &[]),
+            entry("OpenCode", &["open code"]),
+            entry("Rune", &[]),
+        ];
+        let screen: Vec<String> = (0..24).map(|i| format!("ScreenWord{i}")).collect();
+        let combined = prioritize_screen(&saved, &screen);
+        assert_eq!(&combined[..saved.len()], saved.as_slice());
+        let prompt = prompt_for(&combined, 500).unwrap();
+        assert!(prompt.starts_with("Hex, OpenCode, Rune"));
+        assert!(prompt.contains("ScreenWord0"));
+        assert_eq!(
+            prompt_chars("qwen3_asr"),
+            prompt_chars("whisper"),
+            "Qwen3-ASR and Whisper share one prompt budget"
+        );
+        let combined = compose_prompt(Some("Hex, OpenCode"), Some("screen text"), 500);
+        assert_eq!(combined.as_deref(), Some("Hex, OpenCode screen text"));
+        let bounded = compose_prompt(Some("Hex"), Some(&"字".repeat(600)), 500).unwrap();
+        assert_eq!(bounded.chars().count(), 500);
+        assert!(bounded.starts_with("Hex 字"));
+    }
+
+    #[test]
+    fn corroborated_short_tech_terms_bias_while_english_stopwords_never_do() {
+        let entries = vec![
+            entry("git", &[]),
+            entry("tsx", &[]),
+            entry("NaN", &[]),
+            entry("the", &[]),
+            entry("run", &[]),
+            entry("key", &[]),
+            entry("zip", &[]),
+            entry("Run", &["ron"]),
+        ];
+        let (_, opts) = bias_for_with_screen(
+            &entries,
+            &["the".into(), "run".into(), "key".into(), "zip".into()],
+            VocabularyBoost::Normal,
+        )
+        .unwrap();
+        assert_eq!(opts.contextual_terms, [0, 1, 2]);
+        assert_eq!(opts.sounds_like, [(7, "ron".into())]);
     }
 
     #[test]
@@ -741,6 +1066,22 @@ mod tests {
         assert!(!terms_used(VocabularyUse::Bias, VocabularyBoost::Off));
         assert!(terms_used(VocabularyUse::Prompt, VocabularyBoost::Off));
         assert!(!terms_used(VocabularyUse::None, VocabularyBoost::Normal));
+        assert!(stream_terms_used(
+            VocabularyUse::Bias,
+            VocabularyBoost::Normal
+        ));
+        assert!(!stream_terms_used(
+            VocabularyUse::Bias,
+            VocabularyBoost::Off
+        ));
+        assert!(!stream_terms_used(
+            VocabularyUse::Prompt,
+            VocabularyBoost::Normal
+        ));
+        assert!(!stream_terms_used(
+            VocabularyUse::None,
+            VocabularyBoost::Normal
+        ));
     }
 
     #[test]
@@ -791,11 +1132,12 @@ mod tests {
             entry("Cappuccino", &["capuchin", "cap a chino"]),
             entry("Rune", &[]),
         ];
-        list.extend((0..70).map(|index| entry(&format!("term {index}"), &["x"])));
+        list.extend((0..140).map(|index| entry(&format!("term {index}"), &["x"])));
         let (terms, options) = bias_for(&list, VocabularyBoost::Strong).unwrap();
         assert_eq!(terms.len(), MAX_BIASED_TERMS);
         assert_eq!(terms[..2], ["Cappuccino", "Rune"]);
         assert_eq!(options.boost, Some(4.0));
+        assert!(options.contextual_terms.is_empty());
         assert_eq!(
             options.sounds_like[..2],
             [(0, "capuchin".into()), (0, "cap a chino".into())]
@@ -807,6 +1149,9 @@ mod tests {
                 .iter()
                 .all(|(index, _)| *index < MAX_BIASED_TERMS)
         );
+        let (_, with_screen) =
+            bias_for_with_screen(&list[..4], &["rune".into()], VocabularyBoost::Normal).unwrap();
+        assert_eq!(with_screen.contextual_terms, [1]);
     }
 
     #[test]
@@ -1003,6 +1348,27 @@ mod tests {
     }
 
     #[test]
+    fn an_apple_speech_transcript_is_corrected_like_a_gguf_one() {
+        use crate::transcription::transcript::{Transcript, TranscriptSegment};
+        let corrections = corrections_for(&[entry("Wealthsimple", &["well simple"])]).unwrap();
+        let segment = |text: &str| TranscriptSegment {
+            start_ms: 0,
+            end_ms: 1_000,
+            text: text.into(),
+        };
+        let mut transcript = Transcript {
+            text: "Open well simple today.".into(),
+            segments: vec![segment("Open well simple today.")],
+            words: vec![segment("well"), segment("simple")],
+        };
+        correct_hex(&mut transcript, &corrections);
+        assert_eq!(transcript.text, "Open Wealthsimple today.");
+        assert_eq!(transcript.segments[0].text, "Open Wealthsimple today.");
+        // A two-word spelling never matches inside one timed word.
+        assert_eq!(transcript.words[0].text, "well");
+    }
+
+    #[test]
     fn a_multi_word_spelling_corrects_text_and_segments_but_not_words() {
         let corrections = corrections_for(&[entry("OpenCode", &["open code"])]).unwrap();
         let mut transcript = timed_transcript("use open code now", &["use", "open", "code", "now"]);
@@ -1027,10 +1393,10 @@ mod tests {
         assert_eq!(prompt_for(&list, 20).as_deref(), Some("Kaffar, Rodolfo"));
         assert_eq!(prompt_for(&list, 3), None);
         assert_eq!(prompt_for(&[], 100), None);
-        let many: Vec<_> = (0..100).map(|n| entry(&format!("T{n}"), &[])).collect();
+        let many: Vec<_> = (0..160).map(|n| entry(&format!("T{n}"), &[])).collect();
         // Only the character budget limits the prompt, not the bias's term cap.
         let prompt = prompt_for(&many, 10_000).unwrap();
-        assert_eq!(prompt.split(", ").count(), 100);
+        assert_eq!(prompt.split(", ").count(), 160);
         let prompt = prompt_for(&many, 1_000).unwrap();
         assert!(prompt.split(", ").count() > MAX_BIASED_TERMS);
         assert!(prompt.chars().count() <= 1_000);
@@ -1043,23 +1409,26 @@ mod tests {
             .collect();
         for count in [0, 1, 20, 40, 64, 65, 200] {
             let list = &many[..count];
-            for architecture in ["whisper", "qwen3_asr"] {
-                let prompt = prompt_for(list, prompt_chars(architecture).unwrap());
-                let taken = prompt.map_or(0, |prompt| prompt.split(", ").count());
-                assert_eq!(
-                    terms_read(list, architecture),
-                    taken,
-                    "{architecture} {count}"
-                );
-            }
+            let whisper_prompt = prompt_for(list, prompt_chars("whisper").unwrap());
+            let whisper_taken = whisper_prompt.map_or(0, |prompt| prompt.split(", ").count());
+            assert_eq!(
+                terms_read(list, "whisper"),
+                whisper_taken,
+                "whisper {count}"
+            );
+            assert_eq!(
+                terms_read(list, "qwen3_asr"),
+                whisper_taken,
+                "qwen3_asr shares the whisper prompt {count}"
+            );
             let biased =
                 bias_for(list, VocabularyBoost::Normal).map_or(0, |(terms, _)| terms.len());
             assert_eq!(terms_read(list, "parakeet"), biased);
             assert_eq!(terms_read(list, "sense_voice"), 0);
         }
         assert_eq!(terms_read(&many, "parakeet"), MAX_BIASED_TERMS);
-        assert!(terms_read(&many, "whisper") < terms_read(&many, "qwen3_asr"));
-        assert!(terms_read(&many, "qwen3_asr") < many.len());
+        assert_eq!(terms_read(&many, "qwen3_asr"), terms_read(&many, "whisper"));
+        assert!(terms_read(&many, "whisper") < many.len());
     }
 
     #[test]
@@ -1087,7 +1456,10 @@ mod tests {
             serde_json::to_value(VocabularyBoost::Strong).unwrap(),
             serde_json::json!("strong")
         );
-        assert_eq!(VocabularyBoost::default().nats(), 2.5);
+        assert_eq!(VocabularyBoost::default().nats(), 1.5);
+        assert!(VocabularyBoost::Off.nats() < VocabularyBoost::Light.nats());
+        assert!(VocabularyBoost::Light.nats() < VocabularyBoost::Normal.nats());
+        assert!(VocabularyBoost::Normal.nats() < VocabularyBoost::Strong.nats());
     }
 
     #[test]

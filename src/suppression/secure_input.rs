@@ -5,7 +5,7 @@
 //! Hex's included; modifier changes still reach them. Carbon hotkeys
 //! (`RegisterEventHotKey`) still fire then, so while secure input is on the
 //! key shortcuts that start something (Annotate and its replay, Paste last,
-//! Paste meeting, and the Screenshots shortcuts) are registered as Carbon
+//! and the Screenshots shortcuts) are registered as Carbon
 //! hotkeys, and each press and release goes where the tap would have sent
 //! it: a `Key` event into the listener's input, or `screenshots::key`.
 //! Only while secure input is on: a Carbon hotkey takes its key before the
@@ -104,11 +104,25 @@ enum Target {
     Capture,
     CaptureReplay,
     PasteLast,
-    PasteMeeting,
+    /// Labs › Model switch shortcut.
+    ModelSwitch,
+    /// Labs › Meeting shortcut.
+    Meeting,
+    /// Labs › Translate's hold shortcut.
+    Translate,
     #[cfg_attr(not(hex_capture), allow(dead_code))]
     Screenshot,
     #[cfg_attr(not(hex_capture), allow(dead_code))]
+    ScreenshotArea,
+    #[cfg_attr(not(hex_capture), allow(dead_code))]
+    ScreenshotWindow,
+    #[cfg_attr(not(hex_capture), allow(dead_code))]
+    ScreenshotScreen,
+    #[cfg_attr(not(hex_capture), allow(dead_code))]
+    ScreenshotHistory,
+    #[cfg_attr(not(hex_capture), allow(dead_code))]
     ScreenshotRecord,
+    ScreenshotText,
 }
 
 impl Target {
@@ -117,9 +131,16 @@ impl Target {
             Self::Capture => "annotate",
             Self::CaptureReplay => "annotate-replay",
             Self::PasteLast => "paste-last",
-            Self::PasteMeeting => "paste-meeting",
+            Self::ModelSwitch => "model-switch",
+            Self::Meeting => "meeting",
+            Self::Translate => "translate",
             Self::Screenshot => "screenshot",
+            Self::ScreenshotArea => "screenshot-area",
+            Self::ScreenshotWindow => "screenshot-window",
+            Self::ScreenshotScreen => "screenshot-screen",
+            Self::ScreenshotHistory => "screenshot-history",
             Self::ScreenshotRecord => "screenshot-record",
+            Self::ScreenshotText => "screenshot-text",
         }
     }
 }
@@ -157,17 +178,35 @@ fn carbon_chord(binding: RuntimeHotkey) -> Option<(u16, u32)> {
     Some((code, carbon))
 }
 
+/// The still and recording shortcuts that ride the annotated-session tap.
+#[derive(Clone, Copy, Debug, Default)]
+struct ScreenshotHotkeys {
+    shot: Option<RuntimeHotkey>,
+    area: Option<RuntimeHotkey>,
+    window: Option<RuntimeHotkey>,
+    screen: Option<RuntimeHotkey>,
+    history: Option<RuntimeHotkey>,
+    record: Option<RuntimeHotkey>,
+    text: Option<RuntimeHotkey>,
+}
+
 /// The shortcuts to register while secure input is on, the first of any
 /// two on the same chord kept.
-fn chords(hotkeys: RuntimeHotkeys, screenshots: [Option<RuntimeHotkey>; 2]) -> Vec<Chord> {
-    let [screenshot, screenshot_record] = screenshots;
+fn chords(hotkeys: RuntimeHotkeys, screenshots: ScreenshotHotkeys) -> Vec<Chord> {
     let candidates = [
         (Target::Capture, hotkeys.capture),
         (Target::CaptureReplay, hotkeys.capture_replay),
         (Target::PasteLast, hotkeys.paste_last),
-        (Target::PasteMeeting, hotkeys.paste_meeting),
-        (Target::Screenshot, screenshot),
-        (Target::ScreenshotRecord, screenshot_record),
+        (Target::ModelSwitch, hotkeys.model_switch),
+        (Target::Meeting, hotkeys.meeting),
+        (Target::Translate, hotkeys.translate),
+        (Target::Screenshot, screenshots.shot),
+        (Target::ScreenshotArea, screenshots.area),
+        (Target::ScreenshotWindow, screenshots.window),
+        (Target::ScreenshotScreen, screenshots.screen),
+        (Target::ScreenshotHistory, screenshots.history),
+        (Target::ScreenshotRecord, screenshots.record),
+        (Target::ScreenshotText, screenshots.text),
     ];
     let mut chords = Vec::<Chord>::new();
     for (target, binding) in candidates {
@@ -373,6 +412,20 @@ pub(crate) fn refresh() {
     }
 }
 
+/// Reconciles the Carbon registrations after the HUD recording state or its
+/// shortcut bindings change, from any thread. Does nothing before [`start`]
+/// installed the handler.
+pub(crate) fn reconcile_hotkeys() {
+    if !STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    if MainThreadMarker::new().is_some() {
+        poll();
+    } else {
+        crate::macos_rune::on_main_thread(refresh);
+    }
+}
+
 fn poll() {
     // SAFETY: a read-only HIToolbox query.
     let secure = enabled();
@@ -437,20 +490,40 @@ fn poll() {
 }
 
 #[cfg(hex_capture)]
-fn screenshot_hotkeys() -> [Option<RuntimeHotkey>; 2] {
-    if crate::labs::screenshots() {
-        [
-            crate::app_settings::screenshot_hotkey(),
-            crate::app_settings::screenshot_record_hotkey(),
-        ]
-    } else {
-        [None, None]
+fn screenshot_hotkeys() -> ScreenshotHotkeys {
+    screenshot_hotkeys_for(
+        crate::labs::screenshots(),
+        ScreenshotHotkeys {
+            shot: crate::app_settings::screenshot_hotkey(),
+            area: crate::app_settings::screenshot_area_hotkey(),
+            window: crate::app_settings::screenshot_window_hotkey(),
+            screen: crate::app_settings::screenshot_screen_hotkey(),
+            history: crate::app_settings::screenshot_history_hotkey(),
+            record: crate::app_settings::screenshot_record_hotkey(),
+            text: crate::app_settings::screenshot_text_hotkey(),
+        },
+    )
+}
+
+/// With Screenshots off, keep only the record fallback: while a HUD recording
+/// is active that is the stop-only chord; when idle it is `None`. No other
+/// screenshot shortcut is revived.
+#[cfg(hex_capture)]
+fn screenshot_hotkeys_for(stills: bool, hotkeys: ScreenshotHotkeys) -> ScreenshotHotkeys {
+    ScreenshotHotkeys {
+        shot: if stills { hotkeys.shot } else { None },
+        area: if stills { hotkeys.area } else { None },
+        window: if stills { hotkeys.window } else { None },
+        screen: if stills { hotkeys.screen } else { None },
+        history: if stills { hotkeys.history } else { None },
+        record: hotkeys.record,
+        text: if stills { hotkeys.text } else { None },
     }
 }
 
 #[cfg(not(hex_capture))]
-fn screenshot_hotkeys() -> [Option<RuntimeHotkey>; 2] {
-    [None, None]
+fn screenshot_hotkeys() -> ScreenshotHotkeys {
+    ScreenshotHotkeys::default()
 }
 
 unsafe extern "C" fn on_hot_key(
@@ -516,7 +589,13 @@ fn deliver(chord: Chord, down: bool) {
     );
     match chord.target {
         #[cfg(hex_capture)]
-        Target::Screenshot | Target::ScreenshotRecord => {
+        Target::Screenshot
+        | Target::ScreenshotArea
+        | Target::ScreenshotWindow
+        | Target::ScreenshotScreen
+        | Target::ScreenshotHistory
+        | Target::ScreenshotRecord
+        | Target::ScreenshotText => {
             crate::screenshots::key(crate::screenshots::Key {
                 code: chord.code,
                 down,
@@ -722,7 +801,11 @@ mod tests {
             ..RuntimeHotkeys::default()
         };
         let screenshot = HotkeyBinding::screenshot_default().runtime();
-        let targets: Vec<Target> = chords(hotkeys, [Some(screenshot), None])
+        let screenshots = ScreenshotHotkeys {
+            shot: Some(screenshot),
+            ..ScreenshotHotkeys::default()
+        };
+        let targets: Vec<Target> = chords(hotkeys, screenshots)
             .iter()
             .map(|chord| chord.target)
             .collect();
@@ -730,10 +813,123 @@ mod tests {
         assert!(targets.contains(&Target::PasteLast));
         assert!(targets.contains(&Target::Screenshot));
         assert!(
-            chords(RuntimeHotkeys::default(), [None, None])
+            chords(RuntimeHotkeys::default(), ScreenshotHotkeys::default())
                 .iter()
                 .all(|chord| chord.target != Target::Capture)
         );
+        let translating = RuntimeHotkeys {
+            translate: Some(option_shift_s()),
+            ..RuntimeHotkeys::default()
+        };
+        assert!(
+            chords(translating, ScreenshotHotkeys::default())
+                .iter()
+                .any(|chord| chord.target == Target::Translate),
+            "Translate's hold shortcut arrives through secure input too"
+        );
+    }
+
+    #[test]
+    fn every_screenshot_shortcut_has_a_secure_input_fallback() {
+        let chord = |code: u16| RuntimeHotkey {
+            key_code: Some(code),
+            ..option_shift_s()
+        };
+        let screenshots = ScreenshotHotkeys {
+            shot: Some(chord(1)),
+            area: Some(chord(8)),
+            window: Some(chord(2)),
+            screen: Some(chord(3)),
+            history: Some(chord(4)),
+            record: Some(chord(5)),
+            text: Some(chord(6)),
+        };
+        let hotkeys = RuntimeHotkeys {
+            paste_last: Some(chord(7)),
+            ..RuntimeHotkeys::default()
+        };
+        assert_eq!(Target::ScreenshotArea.name(), "screenshot-area");
+        let targets: Vec<Target> = chords(hotkeys, screenshots)
+            .iter()
+            .map(|chord| chord.target)
+            .collect();
+        for expected in [
+            Target::Screenshot,
+            Target::ScreenshotArea,
+            Target::ScreenshotWindow,
+            Target::ScreenshotScreen,
+            Target::ScreenshotHistory,
+            Target::ScreenshotRecord,
+            Target::ScreenshotText,
+        ] {
+            assert_eq!(
+                targets.iter().filter(|&&target| target == expected).count(),
+                1,
+                "{expected:?} must register exactly once"
+            );
+        }
+        assert_eq!(
+            targets
+                .iter()
+                .filter(|&&target| target == Target::PasteLast)
+                .count(),
+            1,
+            "unrelated active commands keep their secure-input fallback"
+        );
+        assert_eq!(targets.len(), 8);
+    }
+
+    #[cfg(hex_capture)]
+    #[test]
+    fn labs_off_keeps_only_a_stop_only_record_chord() {
+        let press = |code: u16| RuntimeHotkey {
+            key_code: Some(code),
+            ..option_shift_s()
+        };
+        let start = press(1);
+        let stop = press(5);
+        let all = ScreenshotHotkeys {
+            shot: Some(start),
+            area: Some(start),
+            window: Some(start),
+            screen: Some(start),
+            history: Some(start),
+            record: Some(stop),
+            text: Some(start),
+        };
+        let off = screenshot_hotkeys_for(false, all);
+        assert_eq!(off.record, Some(stop));
+        assert!(off.shot.is_none());
+        assert!(off.area.is_none());
+        assert!(off.window.is_none());
+        assert!(off.screen.is_none());
+        assert!(off.history.is_none());
+        assert!(off.text.is_none());
+        let no_start_shortcuts = RuntimeHotkeys {
+            paste_last: None,
+            ..RuntimeHotkeys::default()
+        };
+        let registered = chords(no_start_shortcuts, off);
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].target, Target::ScreenshotRecord);
+        assert_eq!(registered[0].binding, stop);
+
+        // Once the take ends there is no stop-only binding, so Labs off
+        // revives nothing at all.
+        let ended = screenshot_hotkeys_for(
+            false,
+            ScreenshotHotkeys {
+                record: None,
+                ..all
+            },
+        );
+        assert!(chords(no_start_shortcuts, ended).is_empty());
+
+        // Screenshots on keeps the ordinary screenshot shortcuts.
+        let on = screenshot_hotkeys_for(true, all);
+        assert_eq!(on.shot, Some(start));
+        assert_eq!(on.record, Some(stop));
+        assert_eq!(on.text, Some(start));
     }
 
     #[test]
@@ -741,10 +937,9 @@ mod tests {
         let hotkeys = RuntimeHotkeys {
             capture: Some(option_shift_s()),
             paste_last: Some(option_shift_s()),
-            paste_meeting: None,
             ..RuntimeHotkeys::default()
         };
-        let registered = chords(hotkeys, [None, None]);
+        let registered = chords(hotkeys, ScreenshotHotkeys::default());
         assert_eq!(registered.len(), 1);
         assert_eq!(registered[0].target, Target::Capture);
     }
