@@ -9,6 +9,12 @@ internal class TypingPreferences(context: Context, private val now: () -> Long =
     var layout: Spoken?
         get() = Spoken.matching(prefs.getString("layout", null))
         set(value) { prefs.edit().putString("layout", value?.layoutCode).apply() }
+    var spaceAfterPunctuation: Boolean
+        get() = prefs.getBoolean("spaceAfterPunctuation", false)
+        set(value) { prefs.edit().putBoolean("spaceAfterPunctuation", value).apply() }
+    var smartQuotes: Boolean
+        get() = prefs.getBoolean("smartQuotes", false)
+        set(value) { prefs.edit().putBoolean("smartQuotes", value).apply() }
     var autocorrect: Boolean
         get() = prefs.getBoolean("autocorrect", true)
         set(value) { prefs.edit().putBoolean("autocorrect", value).apply() }

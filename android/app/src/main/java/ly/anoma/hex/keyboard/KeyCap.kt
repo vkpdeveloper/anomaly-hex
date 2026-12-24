@@ -4,15 +4,11 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
-import android.database.ContentObserver
 import android.media.AudioManager
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -36,6 +32,20 @@ internal class KeyCap(context: Context, fill: KeyFill, description: String, pill
                       click: () -> Unit) : FrameLayout(context) {
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     var label: TextView? = null
+    var labelPixels = 0f
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        // Short landscape rows must still fit the digits and the two-line number-pad key.
+        val text = label
+        if (text != null) {
+            val available = MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom
+            // A whole line of the font, so a low keyboard doesn't cut the tails off g and j.
+            val line = text.paint.fontMetrics.run { descent - ascent } / text.textSize
+            val size = minOf(labelPixels, available / if ('\n' in text.text) 2.1f else line)
+            if (size > 0 && text.textSize != size) text.setTextSize(TypedValue.COMPLEX_UNIT_PX, size)
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
     val face = FrameLayout(context)
     /** The system's key click this key plays as it goes down, when the system's Touch sounds are on. */
     var sound = AudioManager.FX_KEYPRESS_STANDARD
@@ -50,7 +60,7 @@ internal class KeyCap(context: Context, fill: KeyFill, description: String, pill
         isFocusable = true; isSoundEffectsEnabled = false; setOnClickListener { click() }
         val corner = KeyboardMetrics.CORNER * resources.displayMetrics.density
         // A pill's radius is half its height; GradientDrawable clamps a large radius to that.
-        fun shape(c: Int) = GradientDrawable().apply { cornerRadius = if (pill) 1e4f else corner; setColor(context.getColor(c)) }
+        fun shape(c: Int) = GradientDrawable().apply { cornerRadius = if (pill) 1e4f else corner; setColor(context.keyColor(c)) }
         face.background = StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_pressed), shape(fill.pressed))
             addState(intArrayOf(), shape(fill.fill))
@@ -67,7 +77,7 @@ internal class KeyCap(context: Context, fill: KeyFill, description: String, pill
         val down = event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_POINTER_DOWN
         val handled = super.dispatchTouchEvent(event)
         if (down) {
-            if (caps.vibrates()) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            caps.tap()
             caps.audio?.playSoundEffect(sound)
         }
         return handled
@@ -99,26 +109,13 @@ internal class KeyCap(context: Context, fill: KeyFill, description: String, pill
 internal fun vibrates(context: Context, haptics: Boolean) =
     haptics && Settings.System.getInt(context.contentResolver, "keyboard_vibration_enabled", 1) != 0
 
-/** Builds keys with the keyboard's colours, font and haptics setting. Sizes are in dp, not sp:
- * Gboard's keys keep their size whatever the system's font scale. It also holds what every key press
- * asks: the system's Keyboard vibration (read once and kept current by an observer while the keys are
- * on screen, not looked up in the settings provider on each press) and the audio service. */
-internal class KeyCaps(private val context: Context, private val haptics: () -> Boolean) {
+internal class KeyCaps(private val context: Context, settings: KeySettings) {
     val audio: AudioManager? = context.getSystemService(AudioManager::class.java)
-    private val vibration = Settings.System.getUriFor("keyboard_vibration_enabled")
-    private var systemVibration = true
-    private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
-        override fun onChange(selfChange: Boolean) { systemVibration = readVibration() }
+    private var haptics = if (settings.haptics) KeyHaptics(context, settings.strength) else null
+    fun updateHaptics(settings: KeySettings) {
+        haptics = if (settings.haptics) KeyHaptics(context, settings.strength) else null
     }
-    private fun readVibration() = Settings.System.getInt(context.contentResolver, "keyboard_vibration_enabled", 1) != 0
-    /** The keys are on screen: follow the system's setting. */
-    fun attach() {
-        systemVibration = readVibration()
-        context.contentResolver.registerContentObserver(vibration, false, observer)
-    }
-    fun detach() = context.contentResolver.unregisterContentObserver(observer)
-    /** [vibrates] for a press: Hex's setting and the system's, as last seen. */
-    fun vibrates() = haptics() && systemVibration
+    fun tap(light: Boolean = false) { haptics?.play(light) }
     private val density = context.resources.displayMetrics.density
     private fun px(value: Float) = (value * density).roundToInt()
 
@@ -131,8 +128,9 @@ internal class KeyCaps(private val context: Context, private val haptics: () -> 
             pill: Boolean = false, weight: Int = 400, click: () -> Unit): KeyCap {
         val c = KeyCap(context, fill, desc, pill, this, click)
         c.label = text(TextView(context), size, weight).apply {
+            c.labelPixels = textSize
             text = s; gravity = Gravity.CENTER
-            maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setTextColor(context.getColor(fill.ink))
+            maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setTextColor(context.keyColor(fill.ink))
             c.face.addView(this, FrameLayout.LayoutParams(-1, -1))
         }
         return c
@@ -140,19 +138,48 @@ internal class KeyCaps(private val context: Context, private val haptics: () -> 
     fun icon(res: Int, desc: String, fill: KeyFill, click: () -> Unit, pill: Boolean = false, size: Float = 24f): KeyCap {
         val c = KeyCap(context, fill, desc, pill, this, click)
         val image = ImageView(context).apply {
-            setImageResource(res); imageTintList = ColorStateList.valueOf(context.getColor(fill.ink))
+            setImageResource(res); imageTintList = ColorStateList.valueOf(context.keyColor(fill.ink))
         }
         c.face.addView(image, FrameLayout.LayoutParams(px(size), px(size), Gravity.CENTER))
         return c
     }
-    /** Row 1's digit in the keycap's top-right corner, as Gboard draws it. */
+    /** The held character in the keycap's top-right corner, as Gboard draws it. */
     fun hint(cap: KeyCap, digit: Char) {
         val view = text(TextView(context), KeyboardMetrics.HINT, 500).apply {
-            text = digit.toString(); setTextColor(context.getColor(R.color.kb_hint))
+            text = digit.toString(); setTextColor(context.keyColor(R.color.kb_hint))
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         cap.face.addView(view, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
             topMargin = px(0.8f); rightMargin = px(2.2f)
         })
+    }
+}
+
+/** Android splits touches between keys, but two fingers on one key still share a stream.
+ * Only the newest press owns moves and lift. The keyboard flushes the previous press on down. */
+internal inline fun KeyCap.presses(crossinline accept: () -> Boolean = { true }, crossinline handle: (KeyCap, MotionEvent, Int, Int) -> Unit) {
+    var pointer = MotionEvent.INVALID_POINTER_ID
+    setOnTouchListener { _, event ->
+        val index = event.actionIndex
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                if (!accept()) return@setOnTouchListener true
+                pointer = event.getPointerId(index)
+                handle(this, event, MotionEvent.ACTION_DOWN, index)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val active = event.findPointerIndex(pointer)
+                if (active >= 0) handle(this, event, MotionEvent.ACTION_MOVE, active)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> if (event.getPointerId(index) == pointer) {
+                pointer = MotionEvent.INVALID_POINTER_ID
+                handle(this, event, MotionEvent.ACTION_UP, index)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                pointer = MotionEvent.INVALID_POINTER_ID
+                handle(this, event, MotionEvent.ACTION_CANCEL, 0)
+            }
+        }
+        true
     }
 }

@@ -1,6 +1,7 @@
 package ly.anoma.hex.keyboard
 
 import android.content.Context
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -19,6 +20,7 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import ly.anoma.hex.MainActivity
 import ly.anoma.hex.R
 import ly.anoma.hex.typing.Suggestion
 import ly.anoma.hex.useSans
@@ -28,7 +30,13 @@ import kotlin.math.roundToInt
  * the right, and between them the suggestions (three words, or two and their emoji), the autofill
  * service's chips ([InlineAutofill]), the chip for something just copied or a screenshot just taken,
  * or the recording's level while dictating. */
-internal class Toolbar(context: Context, private val ime: HexKeyboard, openMenu: () -> Unit) : FrameLayout(context) {
+internal class Toolbar(
+    context: Context,
+    private val ime: HexKeyboard,
+    openMenu: () -> Unit,
+    openClipboard: () -> Unit,
+    openEmoji: () -> Unit,
+) : FrameLayout(context) {
     private companion object {
         const val SUGGESTION = 19.5f
         const val SUGGESTION_MIN = 12f
@@ -52,7 +60,7 @@ internal class Toolbar(context: Context, private val ime: HexKeyboard, openMenu:
     }
     private val density = resources.displayMetrics.density
     private fun px(value: Float) = (value * density).roundToInt()
-    private fun color(id: Int) = context.getColor(id)
+    private fun color(id: Int) = context.keyColor(id)
     private val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val toolbarHeight = px(if (landscape) KeyboardMetrics.TOOLBAR_LANDSCAPE else KeyboardMetrics.TOOLBAR)
     private val shotHeight = toolbarHeight - px(6f)
@@ -65,6 +73,9 @@ internal class Toolbar(context: Context, private val ime: HexKeyboard, openMenu:
     private val micFace = View(context)
     private val micIcon = ImageView(context)
 
+    private val tools = LinearLayout(context)
+    private val revealTools = Runnable { tools.visibility = VISIBLE }
+    private var toolsAllowed = false
     private val slots = LinearLayout(context)
     // Three word slots, then two narrower ones for emoji, which take the third word's place.
     private val slotViews = List(5) { FrameLayout(context) }
@@ -74,6 +85,8 @@ internal class Toolbar(context: Context, private val ime: HexKeyboard, openMenu:
     /** What each slot's description was made for, so a key that leaves a slot as it was does no work on it. */
     private val describedKinds = arrayOfNulls<Suggestion.Kind>(5)
     private val fitPaint = TextPaint()
+    private val widths = FloatArray(3)
+    private val rooms = FloatArray(3)
     private val clip = Rect()
     private var fitted = 0f
     /** The strip holds only next-word guesses, which a fresh copy or photo replaces. */
@@ -136,6 +149,17 @@ internal class Toolbar(context: Context, private val ime: HexKeyboard, openMenu:
     init {
         // Everything centres on the line Gboard's toolbar icons sit on, a little above the middle.
         setPadding(0, 0, 0, (toolbarHeight - 2 * centre).coerceAtLeast(0))
+
+        tools.visibility = GONE
+        fun tool(icon: Int, label: Int, click: () -> Unit) {
+            tools.addView(button(icon, 22f, label, click), LinearLayout.LayoutParams(0, -1, 1f))
+        }
+        tool(R.drawable.ic_clipboard, R.string.keyboard_clipboard, openClipboard)
+        tool(R.drawable.ic_emoji, R.string.keyboard_emoji, openEmoji)
+        tool(R.drawable.ic_settings, R.string.keyboard_settings) {
+            context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+        addView(tools, LayoutParams(-1, -1).apply { marginStart = px(32.6f); marginEnd = px(34.4f) })
 
         for (i in 0..4) {
             if (i > 0) slots.addView(dividers[i - 1].apply { setBackgroundColor(color(R.color.kb_function)) },
@@ -338,10 +362,6 @@ internal class Toolbar(context: Context, private val ime: HexKeyboard, openMenu:
         val emojiShown = emoji.isNotEmpty()
         slotViews[2].visibility = if (emojiShown || phrase != null) GONE else VISIBLE
         dividers[1].visibility = slotViews[2].visibility
-        (slotViews[1].layoutParams as LinearLayout.LayoutParams).let { p ->
-            val weight = if (phrase != null) 2f else 1f
-            if (p.weight != weight) { p.weight = weight; slotViews[1].layoutParams = p }
-        }
         dividers[2].visibility = if (emojiShown) VISIBLE else GONE
         slotViews[3].visibility = dividers[2].visibility
         dividers[3].visibility = if (emoji.size > 1) VISIBLE else GONE
@@ -375,16 +395,28 @@ internal class Toolbar(context: Context, private val ime: HexKeyboard, openMenu:
     // to 12 dp; a word too long even then is cut. Set only when it changes, since a new size lays the
     // keyboard out again.
     private fun fitWords() {
-        var size = px(SUGGESTION).toFloat()
-        for (i in 0..2) {
+        val max = px(SUGGESTION).toFloat()
+        val min = px(SUGGESTION_MIN).toFloat()
+        val count = if (slotViews[2].visibility == VISIBLE) 3 else 2
+        var available = slots.width - (count - 1) * px(1f)
+        for (i in 3..4) if (slotViews[i].visibility == VISIBLE) available -= slotViews[i].layoutParams.width + px(1f)
+        if (available <= 0) return
+        val padding = words[0].paddingLeft + words[0].paddingRight
+        for (i in 0 until count) {
             val view = words[i]
-            val room = slotViews[i].width - view.paddingLeft - view.paddingRight
-            if (slotViews[i].visibility != VISIBLE || view.text.isEmpty() || room <= 0) continue
-            fitPaint.set(view.paint); fitPaint.textSize = px(SUGGESTION).toFloat()
-            val wide = fitPaint.measureText(view.text, 0, view.text.length)
-            if (wide > room) size = minOf(size, px(SUGGESTION) * room / wide)
+            fitPaint.set(view.paint); fitPaint.textSize = max
+            widths[i] = fitPaint.measureText(view.text, 0, view.text.length)
         }
-        size = size.coerceAtLeast(px(SUGGESTION_MIN).toFloat())
+        StripSlots.fit(widths, rooms, count, available, padding, min / max, offered[1]?.kind == Suggestion.Kind.Phrase)
+        var size = max
+        for (i in 0 until count) {
+            val params = slotViews[i].layoutParams as LinearLayout.LayoutParams
+            val weight = rooms[i] / available
+            if (params.weight != weight) { params.weight = weight; slotViews[i].layoutParams = params }
+            val room = rooms[i].toInt() - padding
+            if (widths[i] > room && room > 0) size = minOf(size, max * room / widths[i])
+        }
+        size = size.coerceAtLeast(min)
         if (size == fitted) return
         fitted = size
         for (i in 0..2) words[i].setTextSize(TypedValue.COMPLEX_UNIT_PX, size)
@@ -531,6 +563,15 @@ internal class Toolbar(context: Context, private val ime: HexKeyboard, openMenu:
         // A word being typed keeps the whole strip for its suggestions; the chip is for the text as it stands.
         val fixing = fixOffered && idle && !finding && !noting && !undoing && !acting && !filling && !typingWord && offer == null
         fixChip.visibility = if (fixing) VISIBLE else GONE
+        // A strip cleared for a deferred prediction must not flash tools between keys.
+        val empty = idle && !finding && !noting && !undoing && !acting && !filling && !suggesting && offer == null && !fixing
+        if (empty != toolsAllowed) {
+            toolsAllowed = empty
+            if (empty) postDelayed(revealTools, 250) else {
+                removeCallbacks(revealTools)
+                tools.visibility = GONE
+            }
+        }
         (slots.layoutParams as LayoutParams).let { p ->
             val end = px(34.4f) + if (fixing) px(FIX_CHIP + 6f) else 0
             if (p.marginEnd != end) { p.marginEnd = end; slots.layoutParams = p }
@@ -638,7 +679,10 @@ internal class Toolbar(context: Context, private val ime: HexKeyboard, openMenu:
         ime.clips.used(offer)
     }
 
-    override fun onDetachedFromWindow() { cancelGestures(); super.onDetachedFromWindow() }
+    override fun onDetachedFromWindow() {
+        removeCallbacks(revealTools); toolsAllowed = false; tools.visibility = GONE
+        cancelGestures(); super.onDetachedFromWindow()
+    }
     fun cancelGestures() { removeCallbacks(hold); removeCallbacks(expire); held = false; mic.isPressed = false }
 
     private fun text(view: TextView, dp: Float) = view.apply {
@@ -657,7 +701,8 @@ internal class Toolbar(context: Context, private val ime: HexKeyboard, openMenu:
             if (round) shape = GradientDrawable.OVAL else cornerRadius = radius
             setColor(c)
         }
-        addState(intArrayOf(android.R.attr.state_pressed), shape(color(R.color.kb_key_pressed)))
+        val pressed = if (fill == color(R.color.kb_enter)) R.color.kb_enter_pressed else R.color.kb_key_pressed
+        addState(intArrayOf(android.R.attr.state_pressed), shape(color(pressed)))
         addState(intArrayOf(), shape(fill))
     }
 }

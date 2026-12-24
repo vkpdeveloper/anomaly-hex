@@ -22,30 +22,43 @@ internal class CachedText(
     private var afterAll = false
     /** The cursor once the editor has applied every edit sent, or -1 when not known; with no selection. */
     private var caret = -1
+    private var revision = 0
+    // Replacing a selection collapses it immediately, even before the host's first echo.
+    private var selectionStart = -1
     /** Cursor positions the editor has yet to report for edits sent, each with when it was sent. */
     private val expected = ArrayDeque<Pair<Int, Long>>()
 
     /** A field started, with its cursor and the text around it that the editor offered up front, each
      * side asked for up to [INITIAL] characters. */
     fun started(selStart: Int, selEnd: Int, initialBefore: CharSequence?, initialAfter: CharSequence?) {
+        revision++
         drop()
         caret = if (selStart >= 0 && selStart == selEnd) selStart else -1
-        if (caret < 0) return
+        if (caret < 0) { selectionStart = minOf(selStart, selEnd); return }
         initialBefore?.toString()?.let { before = it; beforeAll = it.length == caret }
         // EditorInfo keeps 2048 characters around the cursor. With all of the text before it here (so at
         // most [INITIAL] of them), a text after it shorter than [INITIAL] was not cut either: it is all there is.
         initialAfter?.toString()?.let { after = it; afterAll = beforeAll && it.length < INITIAL }
     }
 
-    fun selectionChanged(selStart: Int, selEnd: Int) {
-        if (selStart < 0 || selStart != selEnd) { lose(); return }
+    // An intermediate echo mustn't move the engine back behind its latest edit.
+    fun selectionChanged(selStart: Int, selEnd: Int): Boolean {
+        revision++
+        if (selStart < 0 || selStart != selEnd) {
+            lose(); selectionStart = minOf(selStart, selEnd)
+            return true
+        }
         val at = expected.indexOfLast { it.first == selStart }
-        if (at >= 0) { repeat(at + 1) { expected.removeFirst() }; return }
-        if (expected.isEmpty() && selStart == caret) return
+        if (at >= 0 && fresh()) {
+            repeat(at + 1) { expected.removeFirst() }
+            return expected.isEmpty()
+        }
+        // Even an unchanged caret may accompany an app rewrite of the same length.
         drop(); caret = selStart
+        return true
     }
 
-    private fun drop() { before = null; after = null; beforeAll = false; afterAll = false; expected.clear() }
+    private fun drop() { selectionStart = -1; before = null; after = null; beforeAll = false; afterAll = false; expected.clear() }
     // The copy holds only while every edit sent was reported in time.
     private fun fresh(): Boolean {
         val oldest = expected.firstOrNull() ?: return caret >= 0
@@ -60,7 +73,8 @@ internal class CachedText(
         if (!fresh()) return field.before(length)
         before?.let { if (it.length >= length || beforeAll) return it.takeLast(length) }
         val read = field.before(maxOf(length, WINDOW)) ?: return null
-        before = read; beforeAll = read.length < maxOf(length, WINDOW)
+        // Editors may cap a reply well below the requested length.
+        before = read; beforeAll = read.length == caret
         return read.takeLast(length)
     }
     override fun after(length: Int): String? {
@@ -79,23 +93,33 @@ internal class CachedText(
     }
 
     override fun commit(text: String): Boolean {
+        val sent = revision
         val ok = field.commit(text)
-        if (!ok) lose() else if (fresh()) {
+        // A synchronous selection callback already describes the result of this edit.
+        if (revision != sent) return ok
+        if (!ok) lose()
+        else if (selectionStart >= 0) {
+            moved(selectionStart + text.length)
+            selectionStart = -1
+        } else if (fresh()) {
             before = before?.let { b -> (b + text).let { all -> if (all.length > KEEP) { beforeAll = false; all.takeLast(KEEP) } else all } }
             moved(caret + text.length)
         }
         return ok
     }
-    override fun deleteBefore(length: Int) = deleted(field.deleteBefore(length), length, 0)
+    override fun deleteBefore(length: Int) = deleted(revision, field.deleteBefore(length), length, 0)
     override fun deleteCodePointsBefore(count: Int): Boolean {
         val units = before?.takeIf { fresh() }?.let { codeUnits(it, count) }
+        val sent = revision
         val ok = field.deleteCodePointsBefore(count)
+        if (sent != revision) return ok
         if (units == null) { lose(); return ok }
-        return deleted(ok, units, 0)
+        return deleted(sent, ok, units, 0)
     }
-    override fun deleteAround(before: Int, after: Int) = deleted(field.deleteAround(before, after), before, after)
+    override fun deleteAround(before: Int, after: Int) = deleted(revision, field.deleteAround(before, after), before, after)
     // The editor deletes what there is: at most [caret] characters before the cursor.
-    private fun deleted(ok: Boolean, length: Int, ahead: Int): Boolean {
+    private fun deleted(sent: Int, ok: Boolean, length: Int, ahead: Int): Boolean {
+        if (sent != revision) return ok
         if (!ok) { lose(); return false }
         if (!fresh()) return true
         val gone = minOf(length, caret)
@@ -113,8 +137,13 @@ internal class CachedText(
     // A cursor put somewhere in the text the copy holds (each step of a slide on space) moves the copy
     // with it: read from the editor, every step waited 17 ms for Messages on the emulator.
     override fun setSelection(start: Int, end: Int): Boolean {
+        val sent = revision
         val ok = field.setSelection(start, end)
-        if (!ok || start != end || !fresh() || !moveCopy(start)) lose()
+        if (sent != revision) return ok
+        if (!ok || start != end || !fresh() || !moveCopy(start)) {
+            lose()
+            if (ok) selectionStart = minOf(start, end)
+        }
         return ok
     }
     private fun moveCopy(to: Int): Boolean {
@@ -147,8 +176,14 @@ internal class CachedText(
     // A whole read is the copy too: the editor answers after every edit sent, so it is current.
     override fun allFromEditor(): FieldState? {
         val read = field.all() ?: return null
-        if (read.selStart == read.selEnd && (caret < 0 || caret == read.selStart)) {
-            if (caret < 0) expected.clear()
+        if (read.selStart !in 0..read.text.length || read.selEnd !in 0..read.text.length) {
+            lose(); return null
+        }
+        if (read.selStart != read.selEnd) {
+            lose(); selectionStart = minOf(read.selStart, read.selEnd)
+        } else {
+            selectionStart = -1
+            if (caret != read.selStart) expected.clear()
             caret = read.selStart
             before = read.text.substring(0, caret); beforeAll = true
             after = read.text.substring(caret); afterAll = true

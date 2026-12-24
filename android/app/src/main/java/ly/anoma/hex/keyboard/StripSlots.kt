@@ -15,20 +15,88 @@ internal object StripSlots {
      * middle slot, at twice its width, and one word the left. */
     fun place(list: List<Suggestion>): Array<Suggestion?> {
         val shown = arrayOfNulls<Suggestion>(COUNT)
-        val emoji = list.filter { it.kind == Suggestion.Kind.Emoji }.take(2)
-        val words = list.filter { it.kind != Suggestion.Kind.Emoji }
-        val phrase = words.firstOrNull { it.kind == Suggestion.Kind.Phrase }
+        var words = 0
+        var emoji = EMOJI.first
+        var phrase: Suggestion? = null
+        var ordered = false
+        for (i in list.indices) {
+            val s = list[i]
+            when (s.kind) {
+                Suggestion.Kind.Emoji -> {
+                    if (emoji <= EMOJI.last) shown[emoji++] = s
+                    ordered = true
+                }
+                Suggestion.Kind.Phrase -> if (phrase == null) phrase = s
+                else -> {
+                    if (s.kind == Suggestion.Kind.Typed) ordered = true
+                    if (words <= WORDS.last) shown[words++] = s
+                }
+            }
+        }
         if (phrase != null) {
-            shown[1] = phrase; shown[0] = words.firstOrNull { it !== phrase }
-        } else if (inOrder(list)) {
-            words.take(if (emoji.isEmpty()) 3 else 2).forEachIndexed { i, slot -> shown[i] = slot }
-        } else { shown[1] = words.getOrNull(0); shown[0] = words.getOrNull(1); shown[2] = words.getOrNull(2) }
-        emoji.forEachIndexed { i, slot -> shown[EMOJI.first + i] = slot }
+            shown[1] = phrase
+            shown[2] = null
+        } else if (emoji > EMOJI.first) {
+            shown[2] = null
+        } else if (!ordered) {
+            val best = shown[0]
+            shown[0] = shown[1]
+            shown[1] = best
+        }
         return shown
     }
 
     private fun inOrder(list: List<Suggestion>) =
         list.any { it.kind == Suggestion.Kind.Emoji || it.kind == Suggestion.Kind.Typed }
+
+    // Equal tap targets until shrinking alone would cut a word. Borrow only unused room
+    // from the other slots, keeping at least three quarters of each. Both arrays are reused.
+    fun fit(widths: FloatArray, rooms: FloatArray, count: Int, available: Int, padding: Int, scale: Float, phrase: Boolean) {
+        if (phrase) {
+            rooms[0] = available / 3f
+            rooms[1] = available - rooms[0]
+            return
+        }
+        val equal = available.toFloat() / count
+        var spare = 0f
+        var need = 0f
+        for (i in 0 until count) {
+            val delta = kotlin.math.ceil(widths[i] * scale) + padding - equal
+            rooms[i] = maxOf(delta, -equal / 4)
+            if (delta > 0) need += delta else spare -= rooms[i]
+        }
+        val move = minOf(need, spare)
+        for (i in 0 until count) {
+            val delta = rooms[i]
+            rooms[i] = when {
+                move <= 0 -> equal
+                delta > 0 -> equal + delta * move / need
+                else -> equal + delta * move / spare
+            }
+        }
+    }
+
+    // As letters change, keep surviving completions in place without displacing the literal,
+    // the correction, or a phrase. Copy only when two visible words actually need to swap.
+    fun continuing(before: Array<Suggestion?>, next: List<Suggestion>): List<Suggestion> {
+        if (next.size < 2 || next.any { it.kind == Suggestion.Kind.Phrase }) return next
+        val ordered = inOrder(next)
+        val count = minOf(next.size, if (next.any { it.kind == Suggestion.Kind.Emoji }) 2 else 3)
+        var moved: MutableList<Suggestion>? = null
+        for (i in 0 until count) {
+            val slot = if (ordered || i == 2) i else 1 - i
+            val old = before[slot] ?: continue
+            val words = moved ?: next
+            if (words[i].kind != Suggestion.Kind.Word || words[i].text == old.text) continue
+            for (j in 0 until count) {
+                if (words[j].kind != Suggestion.Kind.Word || words[j].text != old.text) continue
+                if (moved == null) moved = next.toMutableList()
+                java.util.Collections.swap(moved, i, j)
+                break
+            }
+        }
+        return moved ?: next
+    }
 
     /**
      * [next] in the order that keeps what [before] (as [place] put it) already showed where it was: the

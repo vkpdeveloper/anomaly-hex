@@ -40,9 +40,13 @@ internal class ClipboardPanel(context: Context, private val ime: HexKeyboard, pr
     }
     private val density = resources.displayMetrics.density
     private fun px(value: Float) = (value * density).roundToInt()
-    private fun color(id: Int) = context.getColor(id)
+    private fun color(id: Int) = context.keyColor(id)
     private val title = TextView(context)
     private val clear = TextView(context)
+    private val searchButton = round(R.drawable.ic_search, context.getString(R.string.keyboard_clipboard_search),
+        android.graphics.Color.TRANSPARENT, search)
+    private val cancelClear = round(R.drawable.ic_close, context.getString(R.string.keyboard_cancel_clear),
+        android.graphics.Color.TRANSPARENT) { confirmClear(false) }
     private val scroll = ScrollView(context)
     private val content = LinearLayout(context)
     /** The clip showing Pin and Delete, after a touch and hold. */
@@ -50,6 +54,7 @@ internal class ClipboardPanel(context: Context, private val ime: HexKeyboard, pr
     private val resetTitle = Runnable { title.setText(R.string.keyboard_clipboard) }
 
     init {
+        cancelClear.visibility = GONE
         orientation = VERTICAL
         val top = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(px(7.5f), 0, px(4f), 0) }
         top.addView(round(R.drawable.ic_arrow_back, context.getString(R.string.keyboard_back), color(R.color.kb_emoji_pill), close),
@@ -60,16 +65,25 @@ internal class ClipboardPanel(context: Context, private val ime: HexKeyboard, pr
             accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
         }
         top.addView(title, LayoutParams(0, -2, 1f))
-        top.addView(round(R.drawable.ic_search, context.getString(R.string.keyboard_clipboard_search), android.graphics.Color.TRANSPARENT, search),
-            LayoutParams(px(34f), px(34f)))
+        top.addView(searchButton, LayoutParams(px(34f), px(34f)))
+        top.addView(cancelClear, LayoutParams(px(48f), px(48f)))
         clear.apply {
             text(this, KeyboardMetrics.LABEL); useSans(500); setTextColor(color(R.color.kb_ink)); setText(R.string.keyboard_clear)
-            gravity = Gravity.CENTER; setPadding(px(14f), 0, px(14f), 0); isFocusable = true
+            gravity = Gravity.CENTER; isFocusable = true
             background = pressable(android.graphics.Color.TRANSPARENT, px(17f).toFloat())
-            setOnClickListener { acting = null; ime.clips.clearRecent() }
+            minimumWidth = px(48f); setPadding(px(8f), 0, px(8f), 0)
+            setOnClickListener {
+                if (cancelClear.visibility == VISIBLE) {
+                    confirmClear(false)
+                    ime.clips.clearRecent()
+                } else {
+                    if (acting != null) { acting = null; show() }
+                    confirmClear(true)
+                }
+            }
         }
-        top.addView(clear, LayoutParams(-2, px(34f)))
-        addView(top, LayoutParams(-1, px(42f)))
+        top.addView(clear, LayoutParams(-2, px(48f)))
+        addView(top, LayoutParams(-1, px(48f)))
 
         content.orientation = VERTICAL
         content.setPadding(px(8f), 0, px(8f), px(8f))
@@ -79,7 +93,16 @@ internal class ClipboardPanel(context: Context, private val ime: HexKeyboard, pr
         addView(scroll, LayoutParams(-1, 0, 1f))
     }
 
-    fun open() { acting = null; removeCallbacks(resetTitle); resetTitle.run(); show(spread = true); scroll.scrollTo(0, 0) }
+    private fun confirmClear(asking: Boolean) {
+        removeCallbacks(resetTitle)
+        cancelClear.visibility = if (asking) VISIBLE else GONE
+        searchButton.visibility = if (asking) GONE else VISIBLE
+        title.setPadding(px(if (asking) 4f else 12f), 0, px(8f), 0)
+        title.maxLines = if (asking) 2 else 1
+        title.setText(if (asking) R.string.keyboard_confirm_clear else R.string.keyboard_clipboard)
+    }
+
+    fun open() { acting = null; confirmClear(false); show(spread = true); scroll.scrollTo(0, 0) }
 
     // The list's pieces not built yet. Each clip is a card of several views, so a long list built in one
     // go is a long stall as the panel opens; the rows that show are built at once and the rest over the
@@ -101,6 +124,7 @@ internal class ClipboardPanel(context: Context, private val ime: HexKeyboard, pr
         if (clips.none { it.id == acting }) acting = null
         content.removeAllViews()
         clear.visibility = if (clips.any { !it.pinned }) VISIBLE else GONE
+        if (clear.visibility == GONE && cancelClear.visibility == VISIBLE) confirmClear(false)
         if (photos.isNotEmpty()) steps += {
             heading(R.string.keyboard_recent_photos)
             val row = LinearLayout(context)
@@ -180,7 +204,7 @@ internal class ClipboardPanel(context: Context, private val ime: HexKeyboard, pr
             }
             close()
         }
-        card.setOnLongClickListener { acting = clip.id; show(); true }
+        card.setOnLongClickListener { confirmClear(false); acting = clip.id; show(); true }
         // TalkBack reaches Pin and Delete from the clip's actions, without the touch and hold.
         ViewCompat.addAccessibilityAction(card, pinLabel) { _, _ -> pin(clip); true }
         ViewCompat.addAccessibilityAction(card, context.getString(R.string.keyboard_delete_clip)) { _, _ -> ime.clips.delete(clip); true }

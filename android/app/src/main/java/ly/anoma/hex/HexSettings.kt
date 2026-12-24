@@ -213,7 +213,9 @@ internal fun HexSettings(setup: Setup, typing: TypingPreferences, store: Store,
                         Card {
                             Entry("Keyboard layout", if (selectedLayout == null) automatic.label else null,
                                 selectedLayout?.label ?: "Automatic", { open(Page.Layout) })
+                            Rule(); KeyColorRow()
                             Rule(); Toggle("Auto-capitalization", "Capitalize the first word of each sentence", autoCapitalize) { typing.autoCapitalize = it }
+                            PunctuationSettings(typing, revision)
                             Rule(); Toggle("Autocorrect", "Fix typos when you press space", autocorrect) { typing.autocorrect = it }
                             // Shown under Autocorrect while it is on, as on iPhone.
                             if (autocorrect) { Rule(); Toggle("Spatial autocorrect", "Use where taps land to fix typos", spatial) { typing.spatial = it } }
@@ -248,6 +250,7 @@ internal fun HexSettings(setup: Setup, typing: TypingPreferences, store: Store,
                             Rule(); Toggle("Number row", "1 to 0 above the letters", numberRow) { typing.numberRow = it }
                             Rule(); Toggle("Key pop-ups", "Show the letter above your finger", popups) { typing.popups = it }
                             Rule(); Toggle("Haptics", "A light tap when you press a key", haptics) { typing.haptics = it }
+                            KeySettingsRows(revision)
                             Rule(); Toggle("Glide typing", "Slide across the letters to type a word", glide) { typing.glide = it }
                             Rule(); Toggle("Show gesture trail", if (glide) "A line follows your finger" else "Turn on Glide typing",
                                 glideTrail, enabled = glide) { typing.glideTrail = it }
@@ -396,7 +399,7 @@ internal fun HexSettings(setup: Setup, typing: TypingPreferences, store: Store,
     }
 }
 
-@Composable private fun Label(text: String, size: Int = 16, weight: FontWeight = FontWeight.Normal,
+@Composable internal fun Label(text: String, size: Int = 16, weight: FontWeight = FontWeight.Normal,
                               muted: Boolean = false, inverted: Boolean = false, lines: Int = 1, mod: Modifier = Modifier) {
     BasicText(text, mod, style = TextStyle(fontFamily = sans, fontWeight = weight, fontSize = size.sp,
         lineHeight = (size + 5).sp, color = colorResource(if (inverted) R.color.page else if (muted) R.color.quiet else R.color.ink)),
@@ -425,7 +428,7 @@ private fun reflow(lines: List<String>) = buildString {
 @Composable private fun Card(content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(colorResource(R.color.sheet)), content = content)
 }
-@Composable private fun Rule() {
+@Composable internal fun Rule() {
     Spacer(Modifier.fillMaxWidth().padding(start = 16.dp).height(1.dp).background(colorResource(R.color.rule)))
 }
 @Composable private fun RowScope.RowTitle(title: String, note: String?) {
@@ -448,7 +451,7 @@ private fun openSpellCheckers(context: Context) {
         if (action != null && value.isNotEmpty()) Label(value, muted = true, size = if (value == "›") 22 else 15)
     }
 }
-@Composable private fun Toggle(title: String, note: String, on: Boolean, enabled: Boolean = true, change: (Boolean) -> Unit) {
+@Composable internal fun Toggle(title: String, note: String, on: Boolean, enabled: Boolean = true, change: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().toggleable(on, enabled = enabled, role = Role.Switch, onValueChange = change)
         .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

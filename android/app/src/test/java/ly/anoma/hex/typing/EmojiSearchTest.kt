@@ -17,6 +17,18 @@ class EmojiSearchTest {
         assertTrue("🍕" in find("pizza").take(3))
     }
 
+    @Test fun extraAliasesLeaveCommonSearchesAlone() {
+        val extra = File("../benchmark/typing/emoji-search-extra.tsv").readLines()
+            .filterNot { it.startsWith("#") }.associate { it.substringBefore('	') to it.substringAfter('	').split(' ') }
+        val original = names.map { EmojiWords.Named(it.emoji, it.name, it.words - extra[it.emoji].orEmpty().toSet()) }
+        val before = EmojiWords(listOf(lists("en"), lists("slang")), original, listOf(lists("en"), lists("slang"), lists("hien")))
+        for (word in listOf("with", "the")) assertEquals(before.search(word, EmojiWords.Picks()), find(word))
+        assertEquals("😭", find("sob").first())
+        assertEquals("😏", find("smirk").first())
+        assertEquals("😏", find("smirking").first())
+        assertEquals("😂", find("hahaha").first())
+    }
+
     @Test fun hinglishWordsFindTheirEmoji() {
         assertTrue(find("gussa").take(3).any { it == "😡" || it == "😠" })
         assertTrue("☕" in find("chai").take(3))

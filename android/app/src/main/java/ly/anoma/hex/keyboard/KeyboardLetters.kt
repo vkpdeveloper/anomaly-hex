@@ -18,8 +18,8 @@ internal object KeyboardLetters {
     fun rows(layoutCode: String) = rows[layoutCode] ?: rows.getValue("en")
 
     /** Gboard's two symbol pages, row by row; row 3 sits between the page switch and delete. */
-    val numbers = listOf("1234567890", "@#₹_&-+()/", "*\"':;!?")
-    val symbols = listOf("~`|•√π÷×§Δ", "€¥$¢^°={}\\", "%©®™✓[]")
+    val numbers = listOf("1234567890", "@#${LocalCurrency.key}_&-+()/", "*\"':;!?")
+    val symbols = listOf("~`|•√π÷×§Δ", "${LocalCurrency.otherKeys}^°={}\\", "%©®™✓[]")
     /** Row 1's long-press digits, as Gboard's small corner digits show them. */
     fun digit(layoutCode: String, c: Char): Char? = rows(layoutCode)[0].indexOf(c.lowercaseChar())
         .takeIf { it in 0..9 }?.let { "1234567890"[it] }

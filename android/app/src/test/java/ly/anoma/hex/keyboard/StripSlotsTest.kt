@@ -64,6 +64,23 @@ class StripSlotsTest {
             late(listOf(typed("so"), word("some"), word("soon")), listOf(typed("so"), word("soon"), word("some"), word("social")), swap = true))
     }
 
+    @Test fun continuingAWordKeepsCompletionsButLetsTheFixTakeTheMiddle() {
+        val before = StripSlots.place(listOf(typed("so"), word("some"), word("soon")))
+        val next = listOf(typed("soo"), word("soon"), word("soothe"))
+        assertEquals(listOf("soo", "soothe", "soon", null, null),
+            StripSlots.place(StripSlots.continuing(before, next)).texts())
+        val corrected = listOf(typed("soo"), fix("soon"), word("soothe"))
+        assertEquals(corrected, StripSlots.continuing(before, corrected))
+    }
+
+    @Test fun aLongWordBorrowsOnlyTheRoomOtherWordsCanSpare() {
+        val rooms = FloatArray(3)
+        StripSlots.fit(floatArrayOf(260f, 160f, 60f), rooms, 3, 300, 10, .5f, false)
+        assertEquals(listOf(135f, 90f, 75f), rooms.toList())
+        StripSlots.fit(floatArrayOf(120f, 160f, 60f), rooms, 3, 300, 10, .5f, false)
+        assertEquals(listOf(100f, 100f, 100f), rooms.toList())
+    }
+
     @Test fun aFirstStripShowsAsGiven() {
         val next = listOf(word("this"), word("how"), word("for"))
         assertEquals(StripSlots.place(next).texts(), again(emptyList(), next))

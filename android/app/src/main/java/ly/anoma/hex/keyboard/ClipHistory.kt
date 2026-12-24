@@ -1,5 +1,6 @@
 package ly.anoma.hex.keyboard
 
+import android.view.inputmethod.EditorInfo
 import java.util.Base64
 
 /** What a clip holds: text, or an image the keyboard copied into its own files, named by its SHA-256. */
@@ -29,6 +30,10 @@ internal enum class ClipKeep(val ms: Long?) {
  * ([ClipKeeper]'s worker). */
 internal class ClipHistory {
     companion object {
+        /** Check before copying an image or rewriting a link, both of which can save a clip independently. */
+        fun canKeep(sensitive: Boolean, editing: Boolean, secure: Boolean, options: Int) =
+            !sensitive && (!editing || (!secure && options and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING == 0))
+
         const val MAX_RECENT = 200
         /** Unpinned images take disk space until they expire, so fewer of them stay. */
         const val MAX_RECENT_IMAGES = 5

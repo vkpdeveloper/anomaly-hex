@@ -65,10 +65,10 @@ internal class EmojiSearchBar(context: Context, back: () -> Unit, clear: () -> U
                               private val hint: Int = R.string.keyboard_emoji_search) : LinearLayout(context) {
     private val density = resources.displayMetrics.density
     private fun px(value: Float) = (value * density).roundToInt()
-    private fun color(id: Int) = context.getColor(id)
+    private fun color(id: Int) = context.keyColor(id)
     private var empty = true
     // A still cursor, not a blinking one, so the bar never redraws while you aren't typing.
-    private val cursor = Paint().apply { color = context.getColor(R.color.kb_enter) }
+    private val cursor = Paint().apply { color = context.keyColor(R.color.kb_enter) }
     private val query = object : TextView(context) {
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
@@ -139,7 +139,7 @@ internal class EmojiResults(context: Context, ime: HexKeyboard) : FrameLayout(co
         scroll.setOnScrollChangeListener { _, _, y, _, _ -> grid.scrolled(y) }
         addView(scroll, LayoutParams(-1, -1))
         none.apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f); useSans(); setTextColor(context.getColor(R.color.kb_quiet))
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f); useSans(); setTextColor(context.keyColor(R.color.kb_quiet))
             gravity = Gravity.CENTER; setText(R.string.keyboard_emoji_none); visibility = GONE
             accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
         }

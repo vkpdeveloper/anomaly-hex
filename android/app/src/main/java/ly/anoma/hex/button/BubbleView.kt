@@ -127,6 +127,7 @@ internal class BubbleView(
 
     fun show(next: Mode, message: String = "") {
         mode = next
+        keepScreenOn = next == Mode.RECORDING || next == Mode.THINKING // It would time out while you talk.
         when (next) {
             Mode.THINKING -> label = "Thinking"
             Mode.MESSAGE -> label = message

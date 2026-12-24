@@ -563,7 +563,8 @@ internal class TypingWord(val decoder: SpatialDecoder, val spatial: Boolean) {
         if (!allCaps && '\'' !in token) ContextWords.choice(model, token, previousText, null, sentenceStart)
             ?.takeUnless(::blocked)?.let { return it }
         if (model.spelling == "en") {
-            englishFixes[lower]?.takeUnless(::blocked)?.let { return if (allCaps) {
+            val fix = englishFixes[lower] ?: if (model.language == "en") englishContractions[lower] else null
+            fix?.takeUnless(::blocked)?.let { return if (allCaps) {
                 if (token.length >= 3) it.uppercase() else null
             } else cased(it) }
         }

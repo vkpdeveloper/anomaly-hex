@@ -63,13 +63,22 @@ internal class EmojiPanel(context: Context, private val ime: HexKeyboard, privat
     }
     private val density = resources.displayMetrics.density
     private fun px(value: Float) = (value * density).roundToInt()
-    private fun color(id: Int) = context.getColor(id)
+    private fun color(id: Int) = context.keyColor(id)
     private val scroll = ScrollView(context)
     private val grid = EmojiGrid(context, ::pick, ::hold, ime.emojiTones::tone)
     // The skin tones of the emoji being held, over the grid, and behind it a shield a touch outside closes.
     private val body = FrameLayout(context)
     private val shield = View(context)
     private val tones = LinearLayout(context)
+    private val prefs = context.getSharedPreferences("emoji", Context.MODE_PRIVATE)
+    private var pinned = prefs.getString("pinned", "").orEmpty().split(' ').filter(String::isNotEmpty)
+    private val favourites = LinearLayout(context)
+    private val row = HorizontalScrollView(context).apply {
+        isHorizontalScrollBarEnabled = false
+        clipToPadding = false
+        setPadding(px(5f), 0, px(5f), 0)
+        addView(favourites)
+    }
     private val tabs = LinearLayout(context)
     private val tabViews = ArrayList<Pair<FrameLayout, ImageView>>()
     private var emoticons = false
@@ -92,6 +101,7 @@ internal class EmojiPanel(context: Context, private val ime: HexKeyboard, privat
         top.addView(round(R.drawable.ic_search, R.string.keyboard_emoji_search, search), LayoutParams(px(34f), px(34f)).apply { marginEnd = px(7.5f) })
         addView(top, LayoutParams(-1, px(42f)))
 
+        addView(row, LayoutParams(-1, px(48f)))
         scroll.isVerticalScrollBarEnabled = false
         scroll.overScrollMode = OVER_SCROLL_NEVER
         // Gboard's columns stop 5 dp short of each edge; headings still start 12.5 dp in.
@@ -103,7 +113,7 @@ internal class EmojiPanel(context: Context, private val ime: HexKeyboard, privat
         shield.setOnClickListener { closeTones() }
         body.addView(shield, FrameLayout.LayoutParams(-1, -1))
         tones.apply {
-            visibility = GONE; orientation = HORIZONTAL; elevation = px(4f).toFloat()
+            visibility = GONE; orientation = VERTICAL; elevation = px(4f).toFloat()
             background = GradientDrawable().apply { setColor(color(R.color.kb_key)); cornerRadius = px(12f).toFloat() }
             setPadding(px(4f), px(4f), px(4f), px(4f))
         }
@@ -138,6 +148,7 @@ internal class EmojiPanel(context: Context, private val ime: HexKeyboard, privat
 
     private fun showEmoji() {
         emoticons = false
+        showFavourites()
         val all = load(context)
         val recent = ime.emojiRecent.list()
         val sections = ArrayList<EmojiGrid.Section>()
@@ -148,6 +159,7 @@ internal class EmojiPanel(context: Context, private val ime: HexKeyboard, privat
     }
     private fun showEmoticons() {
         emoticons = true
+        closeTones(); row.visibility = GONE
         grid.show(listOf(EmojiGrid.Section(null, EMOTICONS, -1)), columns = 4, emoji = false)
         scroll.scrollTo(0, 0); select(-1)
         styleBottom()
@@ -162,6 +174,30 @@ internal class EmojiPanel(context: Context, private val ime: HexKeyboard, privat
         style(emojiPill, !emoticons); style(emoticonPill, emoticons)
     }
 
+    private fun toggle(emoji: String) {
+        pinned = EmojiFavourites.toggle(pinned, emoji)
+        prefs.edit().putString("pinned", pinned.joinToString(" ")).apply()
+        closeTones()
+        showFavourites()
+        if (emoji in pinned) row.post { row.fullScroll(FOCUS_RIGHT) }
+    }
+
+    private fun showFavourites() {
+        row.visibility = if (pinned.isEmpty()) GONE else VISIBLE
+        favourites.removeAllViews()
+        // In line with the grid's eight columns.
+        val column = ((if (width > 0) width else resources.displayMetrics.widthPixels) - px(10f)) / 8
+        for (emoji in pinned) favourites.addView(TextView(context).apply {
+            text = ime.emojiTones.tone(emoji)
+            contentDescription = text
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 28f)
+            setOnClickListener { pick(emoji) }
+            setOnLongClickListener { toggle(emoji); true }
+            isFocusable = true
+        }, LayoutParams(column, px(48f)))
+    }
+
     private fun pick(text: String) {
         if (emoticons) { ime.engine.type(text); return }
         ime.engine.emoji(text)
@@ -173,21 +209,29 @@ internal class EmojiPanel(context: Context, private val ime: HexKeyboard, privat
     private fun hold(emoji: String, cell: android.graphics.RectF): Boolean {
         if (emoticons) return false
         val variants = EmojiTones.variants(emoji, toneGlyphs::hasGlyph)
-        if (variants.isEmpty()) return false
+        if (variants.isEmpty()) { toggle(emoji); return true }
         tones.removeAllViews()
         val chosen = ime.emojiTones.tone(emoji)
-        for (v in variants) tones.addView(TextView(context).apply {
+        val choices = LinearLayout(context)
+        for (v in variants) choices.addView(TextView(context).apply {
             text = v; setTextSize(TypedValue.COMPLEX_UNIT_DIP, 28f); gravity = Gravity.CENTER; includeFontPadding = false
             contentDescription = v; isFocusable = true
             background = if (v == chosen) GradientDrawable().apply { setColor(color(R.color.kb_key_pressed)); cornerRadius = px(8f).toFloat() } else null
-            setOnClickListener { ime.emojiTones.choose(emoji, v); closeTones(); pick(emoji) }
-        }, LayoutParams(px(44f), px(48f)))
-        val width = px(44f) * variants.size + px(8f)
-        val height = px(56f)
+            setOnClickListener { ime.emojiTones.choose(emoji, v); closeTones(); showFavourites(); pick(emoji) }
+        }, LayoutParams(px(48f), px(48f)))
+        tones.addView(HorizontalScrollView(context).apply { addView(choices) })
+        tones.addView(TextView(context).apply {
+            setText(if (emoji in pinned) R.string.emoji_unpin else R.string.emoji_pin)
+            setTextColor(color(R.color.kb_ink)); gravity = Gravity.CENTER
+            isFocusable = true
+            setOnClickListener { toggle(emoji) }
+        }, LayoutParams(-1, px(48f)))
+        val width = px(48f) * variants.size + px(8f)
+        val height = px(104f)
         val x = cell.centerX() + scroll.paddingLeft - width / 2f
         val y = cell.top - scroll.scrollY - height
         tones.translationX = x.coerceIn(px(4f).toFloat(), (body.width - width - px(4f)).toFloat().coerceAtLeast(0f))
-        tones.translationY = if (y >= 0) y else cell.bottom - scroll.scrollY
+        tones.translationY = (if (y >= 0) y else cell.bottom - scroll.scrollY).coerceIn(0f, (body.height - height).coerceAtLeast(0).toFloat())
         tones.visibility = VISIBLE; shield.visibility = VISIBLE
         return true
     }
@@ -249,13 +293,18 @@ internal class EmojiPanel(context: Context, private val ime: HexKeyboard, privat
             if (radius == 0f) shape = GradientDrawable.OVAL else cornerRadius = radius
             setColor(c)
         }
-        addState(intArrayOf(android.R.attr.state_pressed), shape(color(R.color.kb_key_pressed)))
+        val pressed = if (fill == color(R.color.kb_enter)) R.color.kb_enter_pressed else R.color.kb_key_pressed
+        addState(intArrayOf(android.R.attr.state_pressed), shape(color(pressed)))
         addState(intArrayOf(), shape(fill))
     }
     /** Delete repeats while held, as the keys' delete does. */
     private fun repeatOnHold(view: View, action: () -> Unit) {
         val repeat = object : Runnable {
-            override fun run() { action(); view.postDelayed(this, KeyboardMetrics.DELETE_REPEAT_EVERY) }
+            override fun run() {
+                if (!view.isShown || !view.isPressed) return
+                action()
+                view.postDelayed(this, KeyboardMetrics.DELETE_REPEAT_EVERY)
+            }
         }
         view.setOnTouchListener { v, e ->
             when (e.actionMasked) {
@@ -283,13 +332,13 @@ internal class EmojiGrid(
     private val headingHeight = 21.8f * density
     private val emojiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; textSize = 33.5f * density }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER; textSize = 19f * density; color = context.getColor(R.color.kb_ink)
+        textAlign = Paint.Align.CENTER; textSize = 19f * density; color = context.keyColor(R.color.kb_ink)
         typeface = resources.getFont(R.font.google_sans)
     }
     private val headingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 12.6f * density; color = context.getColor(R.color.kb_quiet); typeface = resources.getFont(R.font.google_sans)
+        textSize = 12.6f * density; color = context.keyColor(R.color.kb_quiet); typeface = resources.getFont(R.font.google_sans)
     }
-    private val pressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = context.getColor(R.color.kb_key) }
+    private val pressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = context.keyColor(R.color.kb_key) }
     private var sections: List<Section> = emptyList()
     private var columns = 8
     private var emoji = true
@@ -308,6 +357,7 @@ internal class EmojiGrid(
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
 
     fun show(sections: List<Section>, columns: Int, emoji: Boolean) {
+        release()
         this.sections = sections; this.columns = columns; this.emoji = emoji
         tops = IntArray(sections.size)
         var y = 0f
@@ -383,7 +433,7 @@ internal class EmojiGrid(
     private fun release() { pressedSection = -1; pressedIndex = -1; removeCallbacks(holding) }
     private var held = false
     private val holding = Runnable {
-        if (pressedSection < 0) return@Runnable
+        if (!isShown || pressedSection < 0) return@Runnable
         val s = sections[pressedSection]
         val cell = width / columns.toFloat()
         val col = pressedIndex % columns

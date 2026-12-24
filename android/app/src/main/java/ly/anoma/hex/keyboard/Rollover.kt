@@ -22,5 +22,11 @@ internal class Rollover {
         return true
     }
 
+    fun flush() {
+        val earlier = commit
+        clear()
+        earlier?.invoke()
+    }
+
     fun clear() { held = null; commit = null }
 }

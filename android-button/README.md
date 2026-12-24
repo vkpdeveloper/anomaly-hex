@@ -8,7 +8,7 @@ the foreground so battery savers don't stop it. No model runs on the phone. Prot
 [`docs/phone-dictation.md`](../docs/phone-dictation.md).
 
 ```sh
-cd android
+cd android-button
 ./gradlew assembleDebug          # app/build/outputs/apk/debug/app-debug.apk
 ./gradlew testDebugUnitTest
 ```

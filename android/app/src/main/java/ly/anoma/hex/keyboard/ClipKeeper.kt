@@ -51,7 +51,8 @@ internal class ClipKeeper(
         const val ASKED_PHOTOS = "askedPhotos"
         /** Settings › Keyboard › Keep clipboard history: a [ClipKeep]'s name. */
         const val KEEP = "keep"
-        /** The clipboard timestamp of the last copy the chip offered and was used, so a restart doesn't offer it again. */
+        /** The last copy considered for history, and the last one used from the chip. */
+        private const val SEEN_COPY = "seenCopyAt"
         private const val USED_COPY = "usedCopyAt"
         fun keep(context: Context) = ClipKeep.of(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEEP, null))
         /** The images the keyboard keeps: one folder in its private files, the pinned and the other clips' lists beside them. */
@@ -211,7 +212,11 @@ internal class ClipKeeper(
         val fresh = at != prefs.getLong(USED_COPY, 0L)
         // The extra predates Android 13's constant; password managers set it on older versions too.
         val sensitive = description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true
-        val keep = !sensitive && !(ime.engine.secure && ime.isInputViewShown)
+        // Reopening the keyboard must not restore deleted clips or admit a previously private copy.
+        val seen = at == prefs.getLong(SEEN_COPY, 0L)
+        if (!seen) prefs.edit().putLong(SEEN_COPY, at).apply()
+        val keep = !seen && ClipHistory.canKeep(sensitive,
+            ime.currentInputStarted, ime.engine.secure, ime.currentInputEditorInfo?.imeOptions ?: 0)
         val item = primary.takeIf { it.itemCount > 0 }?.getItemAt(0)
         val image = item?.uri?.takeIf { description.hasMimeType("image/*") }
         if (image != null) {
@@ -219,14 +224,18 @@ internal class ClipKeeper(
             val offered = fresh && image.authority != authority
             val described = description.filterMimeTypes("image/*")?.firstOrNull()
             if (keep) worker.execute { keepImage(image, described, at, offered) }
+            else if (seen && offered && !sensitive) worker.execute {
+                val saved = history.list(System.currentTimeMillis()).firstOrNull { it.at == at && it.content is ClipContent.Image }
+                if (saved != null) main.post { if (copyAt == at) { copy = ChipOffer.Image(saved); changed() } }
+            }
         } else {
             // A URI that isn't an image (a file, a contact) would paste as its address.
-            val text = (item?.text ?: if (item?.uri == null) item?.coerceToText(ime) else null)?.toString()?.trim()
+            val text = item?.text?.toString()?.trim()
             if (!text.isNullOrEmpty()) {
                 // Only a copy just made: one read again when the keyboard starts would come back as new.
-                if (!sensitive && System.currentTimeMillis() - at < REWRITE_WITHIN_MS && rewrite(text, description.label, at)) return
+                if (keep && System.currentTimeMillis() - at < REWRITE_WITHIN_MS && rewrite(text, description.label, at)) return
                 // A texted code copied from its message is offered as that code, and never kept.
-                if (codes.isCode(text)) { if (fresh) copy = ChipOffer.Code(text.filter(Char::isDigit), at, -1); changed(); return }
+                if (!sensitive && codes.isCode(text)) { if (fresh) copy = ChipOffer.Code(text.filter(Char::isDigit), at, -1); changed(); return }
                 if (fresh) copy = ChipOffer.Text(text, sensitive, at)
                 worker.execute {
                     if (history.add(ClipContent.Text(text), at, secret = !keep) != null) publish()

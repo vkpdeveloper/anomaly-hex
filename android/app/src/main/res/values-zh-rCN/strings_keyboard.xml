@@ -47,4 +47,8 @@
     <string name="keyboard_paste_image">粘贴图片</string>
     <string name="keyboard_add_photo">添加照片</string>
     <string name="keyboard_image_copied">已复制图片。此输入框不能添加图片</string>
+    <string name="emoji_pin">置顶表情</string>
+    <string name="emoji_unpin">取消置顶表情</string>
+    <string name="keyboard_confirm_clear">清除未置顶的内容？</string>
+    <string name="keyboard_cancel_clear">取消清除</string>
 </resources>

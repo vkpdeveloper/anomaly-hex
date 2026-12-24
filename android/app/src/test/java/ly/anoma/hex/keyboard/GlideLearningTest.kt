@@ -62,7 +62,7 @@ class GlideLearningTest {
     }
 
     @Test fun aTappedWordAGlideFollowsAndTheWordBeforeReturnAreLearned() {
-        val k = Keyboard()
+        val k = Keyboard(type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE)
         k.type("said"); k.glide("hello"); k.engine.enter()
         assertEquals("said hello\n", k.field.text)
         assertTrue(k.learned.cost("said", null).isFinite())

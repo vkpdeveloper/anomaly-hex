@@ -39,14 +39,14 @@ internal class InlineAutofill(private val context: Context, show: (unpinned: Lis
     }
 
     private fun style(): android.os.Bundle {
-        val background = Icon.createWithResource(context, R.drawable.autofill_chip).setTint(context.getColor(R.color.kb_key))
+        val background = Icon.createWithResource(context, R.drawable.autofill_chip).setTint(context.keyColor(R.color.kb_key))
         val icon = ImageViewStyle.Builder().setMaxWidth(px(ICON)).setMaxHeight(px(ICON))
             .setLayoutMargin(0, 0, px(8f), 0).build()
         val style = InlineSuggestionUi.newStyleBuilder()
             .setChipStyle(ViewStyle.Builder().setBackground(background).setPadding(px(12f), 0, px(14f), 0).build())
-            .setTitleStyle(TextViewStyle.Builder().setTextColor(context.getColor(R.color.kb_ink))
+            .setTitleStyle(TextViewStyle.Builder().setTextColor(context.keyColor(R.color.kb_ink))
                 .setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16f).build())
-            .setSubtitleStyle(TextViewStyle.Builder().setTextColor(context.getColor(R.color.kb_quiet))
+            .setSubtitleStyle(TextViewStyle.Builder().setTextColor(context.keyColor(R.color.kb_quiet))
                 .setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f).setLayoutMargin(px(6f), 0, 0, 0).build())
             .setStartIconStyle(icon)
             .setEndIconStyle(ImageViewStyle.Builder().setMaxWidth(px(ICON)).setMaxHeight(px(ICON))
