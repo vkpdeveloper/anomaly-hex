@@ -49,5 +49,7 @@ class KeyGestureTest {
         assertTrue(cursor.moveTo(0))
         assertEquals(5 to 7, editor.selection)
         assertFalse(cursor.moveTo(1))
+        val closed = object : KeyboardTextTarget by editor { override fun setSelection(start: Int, end: Int) = false }
+        assertFalse(CursorSlide(closed, 1, 7, readable = true).moveTo(-1))
     }
 }

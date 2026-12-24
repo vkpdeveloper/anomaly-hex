@@ -72,12 +72,11 @@ internal class CursorSlide(private val target: KeyboardTextTarget, start: Int, e
         val position = when {
             next < 0 -> start - left[-next - 1]
             next > 0 -> end + right[next - 1]
-            else -> { target.setSelection(start, end); return true }
+            else -> return target.setSelection(start, end)
         }
         // Selecting, the slide grows the selection from its other end: left from its end, right from its start.
-        if (selecting) target.setSelection(if (next < 0) position else start, if (next < 0) end else position)
+        return if (selecting) target.setSelection(if (next < 0) position else start, if (next < 0) end else position)
         else target.setSelection(position, position)
-        return true
     }
 
     private companion object {

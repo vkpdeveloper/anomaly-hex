@@ -432,6 +432,7 @@ class HexKeyboard : InputMethodService() {
             // Turning the phone makes a new view, and a transcript can still be on its way.
             if (view != null && dictation.phase != DictationPhase.Idle) it.dictation(dictation.phase)
             view = it; engine.surface = it
+            engine.showUndo()
         }
     }
 

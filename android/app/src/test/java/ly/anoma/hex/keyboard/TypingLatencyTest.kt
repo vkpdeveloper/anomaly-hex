@@ -142,6 +142,24 @@ class TypingLatencyTest {
         assertEquals("“hello”", editor.text)
         engine.space(); engine.type("'"); engine.type("8"); engine.type("0")
         assertEquals("“hello” ’80", editor.text)
+        start()
+        engine.type("\""); tap("tomorow"); engine.type("\"")
+        assertEquals("“tomorrow”", editor.text)
+    }
+
+    @Test fun aNewViewStillOffersToUndoADictation() {
+        val offers = mutableListOf<UndoOffer?>()
+        val surface = KeyboardSurface::class.java
+        fun view() = Proxy.newProxyInstance(surface.classLoader, arrayOf(surface)) { _, method, args ->
+            if (method.name == "undo") offers.add(args!![0] as UndoOffer?)
+            null
+        } as KeyboardSurface
+        start()
+        engine.surface = view()
+        engine.insertDictation("See you at six.", "en")
+        offers.clear()
+        engine.surface = view(); engine.showUndo()
+        assertEquals(listOf<UndoOffer?>(UndoOffer.Dictation), offers)
     }
 
     @Test fun punctuationUsesTheCorrectionsSpaceEvenAfterSwitchingPages() {

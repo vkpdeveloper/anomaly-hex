@@ -193,7 +193,7 @@ On space or return, the Kotlin decoder compares each tap with the measured key c
 
 **Keyboard › Key pop-ups** (off by default) shows the letter above your finger. Hold a letter, slide to an accent, and release; that works with pop-ups off too. **Haptics** (on by default) is Hex's own switch and doesn't follow the phone's Keyboard vibration setting, which some phones keep off. **Vibration strength** is the phone's own click until you move it, and does nothing on a phone that can't vary its strength. **Hold delay** (400 ms) is how long a hold takes. **Symbols on letter keys** (off by default) puts Gboard's symbols on the second and third rows: hold a for @.
 
-**Keyboard › Key colors** has seven sets of colors; Default follows the phone's light or dark theme. **Keyboard height** goes from 75% to 125%. Both change an open keyboard at once.
+**Keyboard › Key colors** has seven sets of colors; Default is Hex's own dark gray, in light and dark mode. **Keyboard height** goes from 75% to 125%. Both change an open keyboard at once.
 
 **Keyboard › Space after punctuation** (off by default): a full stop or comma typed after a picked or corrected word takes its space's place and puts one after itself. **Smart quotes** (off by default) types “ ” and ’ in prose, never in addresses, code or passwords.
 

@@ -1885,7 +1885,11 @@ internal class KeyboardEngine(
         val shown = offer != null
         offer = next
         if (next != null) main.postDelayed(dropDictation, UNDO_MS)
-        if (shown || next != null) surface?.undo(when (next) {
+        if (shown || next != null) showUndo()
+    }
+    /** Shows the offer as it stands. A new view starts without it. */
+    fun showUndo() {
+        surface?.undo(when (offer) {
             is Dictated -> UndoOffer.Dictation
             is Fixed -> UndoOffer.Fixes
             null -> null

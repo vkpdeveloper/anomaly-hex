@@ -214,11 +214,12 @@ internal class ClipKeeper(
         val sensitive = description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true
         // Reopening the keyboard must not restore deleted clips or admit a previously private copy.
         val seen = at == prefs.getLong(SEEN_COPY, 0L)
-        if (!seen) prefs.edit().putLong(SEEN_COPY, at).apply()
         val keep = !seen && ClipHistory.canKeep(sensitive,
             ime.currentInputStarted, ime.engine.secure, ime.currentInputEditorInfo?.imeOptions ?: 0)
         val item = primary.takeIf { it.itemCount > 0 }?.getItemAt(0)
         val image = item?.uri?.takeIf { description.hasMimeType("image/*") }
+        // An image to keep counts as seen once it is saved ([keepImage]), so one that couldn't be read is tried again.
+        if (!seen && !(keep && image != null)) prefs.edit().putLong(SEEN_COPY, at).apply()
         if (image != null) {
             // An image the keyboard itself copied (see [insert]) joins the history but isn't offered again.
             val offered = fresh && image.authority != authority
@@ -290,6 +291,8 @@ internal class ClipKeeper(
         val name = digest.digest().joinToString("") { "%02x".format(it) } + "." + extension(mime)
         val file = File(dir, name)
         if (file.exists()) partial.delete() else if (!partial.renameTo(file)) { partial.delete(); return }
+        // Only while it is still the latest copy: a newer one's mark must stay.
+        main.post { if (copyAt == at) prefs.edit().putLong(SEEN_COPY, at).apply() }
         val clip = history.add(ClipContent.Image(name, mime), at) ?: return
         publish()
         if (offered) main.post { if (copyAt == at) { copy = ChipOffer.Image(clip); changed() } }
