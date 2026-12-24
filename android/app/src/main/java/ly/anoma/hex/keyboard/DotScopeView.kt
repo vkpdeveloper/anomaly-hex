@@ -12,7 +12,7 @@ import kotlin.math.sqrt
 internal class DotScopeView(context: Context) : View(context) {
     private val levels = FloatArray(66)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val ink = context.getColor(R.color.kb_ink)
+    private val ink = context.keyColor(R.color.kb_ink)
     private var tick = 0
     private val step = resources.displayMetrics.density * 5f
     private val radius = resources.displayMetrics.density * .95f

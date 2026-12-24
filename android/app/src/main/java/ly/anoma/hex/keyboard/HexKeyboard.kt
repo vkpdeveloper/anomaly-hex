@@ -53,6 +53,8 @@ import ly.anoma.hex.typing.TypingStats
 /** The input method: the editor's lifecycle, the views and dictation. Typing lives in [KeyboardEngine];
  * dictation records here and is transcribed by Hex on the paired computer ([Dictation]). */
 class HexKeyboard : InputMethodService() {
+    internal lateinit var keyColors: KeyColors
+        private set
     private var view: KeyboardView? = null
     internal val feedback by lazy { TypingPreferences(this) }
     internal val layoutLanguage get() = feedback.layout ?: Spoken.system()
@@ -274,6 +276,20 @@ class HexKeyboard : InputMethodService() {
     }
     private val typingChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when (key) {
+            KeyColor.SETTING -> {
+                keyColors = KeyColors(this, KeyColor.read(this))
+                matchNavigationBar()
+                view?.let { old ->
+                    old.cancelGestures()
+                    engine.stopSearch()
+                    setInputView(onCreateInputView())
+                    old.lastPage?.let { view?.showPage(it) }
+                    if (isInputViewShown) {
+                        view?.shown()
+                        engine.configureTyping(keepWord = true)
+                    }
+                }
+            }
             TypingPreferences.SUGGEST_SWEAR_WORDS -> engine.swearWordsChanged()
             // Settings deleted the file; this copy goes too.
             TypingPreferences.FIX_BUTTON -> {
@@ -293,7 +309,8 @@ class HexKeyboard : InputMethodService() {
             TypingPreferences.LEARN_FROM_CORRECTIONS -> if (!feedback.learnFromCorrections) { pendingCorrections.clear(); pendingChanged() }
             TypingPreferences.CONTACT_EMAILS -> contactsSettingChanged()
             TypingPreferences.REPLACEMENTS -> engine.personalWordsChanged()
-            TypingPreferences.NUMBER_ROW -> view?.numberRowChanged()
+            TypingPreferences.NUMBER_ROW, KeySettings.HEIGHT, KeySettings.SYMBOLS, KeySettings.DELAY,
+            KeySettings.STRENGTH, "haptics", "popups", "glideTrail" -> view?.keySettingsChanged()
         }
     }
     internal val previewAllowed get() = !engine.secure
@@ -372,6 +389,7 @@ class HexKeyboard : InputMethodService() {
     override fun onCreate() = traced("hex:onCreate") {
         setTheme(R.style.HexIme)
         super.onCreate()
+        keyColors = KeyColors(this, KeyColor.read(this))
         getSharedPreferences("typing", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(typingChanged)
         getSharedPreferences(ClipKeeper.PREFS, MODE_PRIVATE).registerOnSharedPreferenceChangeListener(clipsChanged)
         contentResolver.registerContentObserver(UserDictionary.Words.CONTENT_URI, true, dictionaryChanged)
@@ -395,8 +413,28 @@ class HexKeyboard : InputMethodService() {
         contactsSettingChanged()
         engine.preload()
     }
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        matchNavigationBar()
+    }
+
+    private fun matchNavigationBar() {
+        val bar = window?.window ?: return
+        @Suppress("DEPRECATION")
+        bar.navigationBarColor = keyColors[R.color.kb_background]
+        val light = android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        bar.insetsController?.setSystemBarsAppearance(if (keyColors.theme == KeyColor.White) light else 0, light)
+    }
+
     override fun onEvaluateFullscreenMode() = false
-    override fun onCreateInputView(): View = traced("hex:onCreateInputView") { KeyboardView(this, this).also { view = it; engine.surface = it } }
+    override fun onCreateInputView(): View = traced("hex:onCreateInputView") {
+        KeyboardView(this, this).also {
+            // Turning the phone makes a new view, and a transcript can still be on its way.
+            if (view != null && dictation.phase != DictationPhase.Idle) it.dictation(dictation.phase)
+            view = it; engine.surface = it
+            engine.showUndo()
+        }
+    }
 
     // Each field gets a number as it starts; an app restarting the same field (chat apps do) keeps it.
     // A transcript comes back to the field it was spoken for, or is copied ([commitSpeech]).
@@ -412,6 +450,7 @@ class HexKeyboard : InputMethodService() {
     }
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) = traced("hex:onStartInputView") {
         super.onStartInputView(info, restarting)
+        matchNavigationBar()
         view?.cancelGestures()
         clips.shown()
         view?.shown()
@@ -425,7 +464,7 @@ class HexKeyboard : InputMethodService() {
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
                                    candidatesStart: Int, candidatesEnd: Int) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        text.selectionChanged(newSelStart, newSelEnd)
+        if (!text.selectionChanged(newSelStart, newSelEnd)) return
         engine.updateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd)
     }
 

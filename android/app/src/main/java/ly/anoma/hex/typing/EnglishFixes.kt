@@ -46,3 +46,11 @@ internal val englishFixes = mapOf(
     "keybaord" to "keyboard", "keboard" to "keyboard", "iphnoe" to "iPhone",
     "ipohne" to "iPhone",
 )
+
+// English only. These short forms may be intentional on the Hinglish layout.
+internal val englishContractions = mapOf(
+    "itd" to "it'd", "thatd" to "that'd", "whod" to "who'd", "thered" to "there'd",
+    "whatd" to "what'd", "howd" to "how'd", "hed" to "he'd", "thatll" to "that'll",
+    "wholl" to "who'll", "therell" to "there'll", "whatll" to "what'll", "shant" to "shan't",
+    "mightnt" to "mightn't",
+)

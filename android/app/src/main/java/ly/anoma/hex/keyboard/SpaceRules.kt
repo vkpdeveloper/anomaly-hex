@@ -10,7 +10,32 @@ internal object SpaceRules {
     const val CLAUSE_MARKS = ",.!?;:)"
 
     /** What goes against the word before rather than after a space a pick held (iPhone Hex's joiners). */
-    const val JOINERS = ",.!?;:)]}'-/\"»…"
+    const val JOINERS = ",.!?;:)]}'-/\"»…’”"
+
+    // Code and addresses can occur inside an otherwise ordinary text field.
+    fun prose(before: String): Boolean {
+        for (i in before.indices.reversed()) {
+            val c = before[i]
+            if (c.isWhitespace()) break
+            if (c in "@/_=<>\\`" || c == '.' && i < before.lastIndex) return false
+        }
+        return true
+    }
+
+    // Only move an automatic space after prose. A number, path or address stays literal.
+    fun moveSpace(before: String, mark: String): Boolean {
+        if (mark.length != 1 || mark[0] !in CLAUSE_MARKS) return false
+        val word = before.trimEnd().takeLastWhile { !it.isWhitespace() }
+        return word.isNotEmpty() && word.all { it.isLetter() || it in "'’" }
+    }
+
+    fun closingQuoteTakesSpace(before: String): Boolean {
+        if (before.length < 2 || before.last() != ' ') return false
+        val last = before[before.length - 2]
+        if (last.isWhitespace() || last == '"' || last == '“') return false
+        val paragraph = before.substringAfterLast('\n')
+        return paragraph.count { it == '"' } % 2 == 1 || paragraph.count { it == '“' } > paragraph.count { it == '”' }
+    }
 
     /** Whether a glided word after [before] takes a space first: it follows a word, a number or a closing
      * mark. A quote closes when something other than a space comes before it. */
@@ -33,6 +58,6 @@ internal object SpaceRules {
     fun separates(after: String?): Boolean {
         val first = after?.firstOrNull() ?: return false
         if (first.isWhitespace()) return first != '\n'
-        return first in ".,!?;:)]}\"'»…"
+        return first in ".,!?;:)]}\"'»…’”"
     }
 }

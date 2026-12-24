@@ -19,8 +19,8 @@ internal class LetterFeedback(private val host: ViewGroup) {
     private val pad = dp(3)
     private val rowHeight = dp(42)
     private fun face(id: Int, radius: Int, border: Boolean = false) = GradientDrawable().apply {
-        setColor(context.getColor(id)); cornerRadius = dp(radius).toFloat()
-        if (border) setStroke(dp(1), context.getColor(R.color.kb_function))
+        setColor(context.keyColor(id)); cornerRadius = dp(radius).toFloat()
+        if (border) setStroke(dp(1), context.keyColor(R.color.kb_function))
     }
     // One bar, its rows and their labels are made once and refilled for each pop-up: building a dozen
     // views and drawables as the finger lands is what a press had to wait for.
@@ -33,14 +33,14 @@ internal class LetterFeedback(private val host: ViewGroup) {
     // The option under the finger. It takes the one shared [selection] drawable, so moving along the
     // options recolours two labels instead of making a drawable for each.
     private val selection = face(R.color.kb_enter, 9)
-    private val ink = context.getColor(R.color.kb_ink)
-    private val litInk = context.getColor(R.color.kb_enter_ink)
+    private val ink = context.keyColor(R.color.kb_ink)
+    private val litInk = context.keyColor(R.color.kb_enter_ink)
     private var lit: TextView? = null
     // While a held key's list is open the keys behind it fade, as Gboard's do, so the list's edges never
     // sit against half a key. The fade is in the colour, not the view's alpha, which would draw the whole
     // view into an offscreen layer.
     private val scrim = View(context).apply {
-        val keyboard = context.getColor(R.color.keyboard)
+        val keyboard = context.keyColor(R.color.kb_background)
         setBackgroundColor((keyboard and 0xFFFFFF) or ((Color.alpha(keyboard) * 0.67f).roundToInt() shl 24))
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
@@ -77,7 +77,7 @@ internal class LetterFeedback(private val host: ViewGroup) {
     }
     /** The key's pop-up: one option shows the letter above the finger; more are a held key's list in one
      * row, the first under the finger and the rest reading away from the nearer edge. */
-    fun present(key: View, options: List<String>) = show(key, listOf(options), 0, options.size > 1)
+    fun present(key: View, options: List<String>, hold: Boolean = false) = show(key, listOf(options), 0, hold)
     /** A held key's options in rows above it, the first row nearest the key, with [above] of that row over
      * the key. Nothing is chosen while the finger stays on the key, so lifting there types the key itself;
      * sliding up or across onto an option chooses the one under the finger ([pickAt]). */
@@ -195,6 +195,15 @@ internal class LetterFeedback(private val host: ViewGroup) {
             return raw.orEmpty().map { (if (c.isUpperCase()) (if (it == 'ß') 'ẞ' else it.uppercaseChar()) else it).toString() }
         }
 
+        private val letterSymbols = "asdfghjklñzxcvbnm".toList().zip("@#\$_&-+()/*\"':;!?".toList()).toMap()
+        private val topSymbols = "qwertyuiop".toList().zip("%\\|=[]<>{}".toList()).toMap()
+
+        fun hint(c: Char, language: String, row: Int, numbers: Boolean, symbols: Boolean): Char? {
+            if (row == 0 && !numbers) KeyboardLetters.digit(language, c)?.let { return it }
+            if (!symbols) return null
+            return letterSymbols[c] ?: if (row == 0) topSymbols[c] else null
+        }
+
         /** What a held letter offers: on row 1 its digit first, under the finger (Gboard types the digit
          * when a held q to p lifts), then its accents with the letter itself. */
         fun holds(c: Char, language: String, digit: Char?): List<String> {
@@ -205,7 +214,7 @@ internal class LetterFeedback(private val host: ViewGroup) {
         // Gboard's held symbols (Pixel 8 emulator, API 36, black box) on the keys Hex's pages share with
         // its: the option Gboard selects first, then the rest left to right. Digits offer themselves first.
         private val symbols = mapOf('1' to "1½⅓¼⅕⅙⅐⅛⅑⅒", '2' to "2⅔⅖", '3' to "3⅗¾⅜", '4' to "4⅘", '5' to "5⅝⅚",
-            '7' to "7⅞", '0' to "0∅ⁿ", '#' to "№", '$' to "¢€£₹¥₱", '-' to "_—–·", '+' to "±", '(' to "<[{",
+            '7' to "7⅞", '0' to "0∅ⁿ", '#' to "№", '$' to LocalCurrency.holds('$'), LocalCurrency.key to LocalCurrency.holds(LocalCurrency.key), '-' to "_—–·", '+' to "±", '(' to "<[{",
             ')' to ">]}", '*' to "†★‡", '"' to "”„“«»", '\'' to "’‚‘‹›", '!' to "¡", '?' to "¿‽", '.' to "…",
             '%' to "‰℅", '^' to "↑←↓→", '=' to "≠∞≈", '<' to "≤«‹⟨", '>' to "≥⟩»›", '•' to "♪♣♠♥♦")
         fun symbolHolds(c: Char): List<String> = symbols[c].orEmpty().map { it.toString() }

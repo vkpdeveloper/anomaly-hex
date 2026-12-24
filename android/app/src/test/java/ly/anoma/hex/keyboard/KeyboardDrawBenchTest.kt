@@ -29,6 +29,27 @@ class KeyboardDrawBenchTest {
         println("BENCH %-34s p50=%.3fus p95=%.3fus p99=%.3fus alloc=%dB/op".format(name, p(.5), p(.95), p(.99), bytes))
     }
 
+    @Test fun letterDownCallbacks() {
+        assumeTrue(System.getenv("HEX_BENCH") == "1")
+        val roll = Rollover()
+        val keys = Array(letters.length) { Any() }
+        var last = 0
+        // Mirror the two callbacks that escape into Rollover and the pending hold on a letter down.
+        measure("letter down, callbacks per press") {
+            val index = it % keys.size
+            roll.down(keys[index]) { last = index }
+            Runnable { last = index }
+        }
+        val commits = Array(keys.size) { index -> { last = index } }
+        val holds = Array(keys.size) { index -> Runnable { last = index } }
+        measure("letter down, callbacks per key") {
+            val index = it % keys.size
+            roll.down(keys[index], commits[index])
+            holds[index]
+        }
+        org.junit.Assert.assertEquals(498 % keys.size, last)
+    }
+
     @Test fun heldOptionsPerPress() {
         assumeTrue(System.getenv("HEX_BENCH") == "1")
         // Before: each key down rebuilt the option lists (and the list around them) for the pop-up.

@@ -3,17 +3,19 @@ package ly.anoma.hex.keyboard
 import android.content.Context
 import android.os.Build
 import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.widget.LinearLayout
 import ly.anoma.hex.R
 import ly.anoma.hex.typing.Suggestion
-import kotlin.math.roundToInt
 
 /** The keyboard's root view: the toolbar and the keys, or the emoji panel, the menu or the clipboard in their place. */
 internal class KeyboardView(context: Context, private val ime: HexKeyboard) : LinearLayout(context), KeyboardSurface {
+    var lastPage: KeyboardPage? = null
+        private set
     private val feedback = LetterFeedback(this)
-    private val toolbar = Toolbar(context, ime, ::openMenu)
+    private val toolbar = Toolbar(context, ime, ::openMenu, ::openClipboard, ::openEmoji)
     private val keys = KeyPlaneView(context, ime, this, feedback)
     private val emoji = EmojiPanel(context, ime, ::closeEmoji, ::openSearch)
     private val search = EmojiSearchBar(context, back = ::openEmoji, clear = { ime.engine.stopSearch(); ime.engine.startSearch() })
@@ -36,10 +38,14 @@ internal class KeyboardView(context: Context, private val ime: HexKeyboard) : Li
         // above it. Where the window already ends above the navigation bar (Android 12) it is 0.
         setOnApplyWindowInsetsListener { _, insets ->
             val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-            setPadding(bars.left, 0, bars.right, bars.bottom)
+            if (paddingLeft != bars.left || paddingRight != bars.right || paddingBottom != bars.bottom) {
+                setPadding(bars.left, 0, bars.right, bars.bottom)
+                // Rotation can deliver insets inside the first measure, before the IME window grows.
+                post { requestLayout() }
+            }
             insets
         }
-        setBackgroundColor(context.getColor(R.color.kb_background))
+        setBackgroundColor(context.keyColor(R.color.kb_background))
         search.visibility = GONE
         addView(search, LayoutParams(LayoutParams.MATCH_PARENT, toolbar.toolbarHeight))
         results.visibility = GONE
@@ -51,14 +57,21 @@ internal class KeyboardView(context: Context, private val ime: HexKeyboard) : Li
         addView(toolbar, LayoutParams(LayoutParams.MATCH_PARENT, toolbar.toolbarHeight))
         addView(keys, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         emoji.visibility = GONE
-        addView(emoji, LayoutParams(LayoutParams.MATCH_PARENT, (EmojiPanel.HEIGHT * resources.displayMetrics.density).roundToInt()))
+        addView(emoji, LayoutParams(LayoutParams.MATCH_PARENT, toolbar.toolbarHeight + keys.keysHeight))
         clipboard.visibility = GONE
-        addView(clipboard, LayoutParams(LayoutParams.MATCH_PARENT, 0))
+        addView(clipboard, LayoutParams(LayoutParams.MATCH_PARENT, toolbar.toolbarHeight + keys.keysHeight))
         menu.visibility = GONE
-        addView(menu, LayoutParams(LayoutParams.MATCH_PARENT, 0))
+        addView(menu, LayoutParams(LayoutParams.MATCH_PARENT, toolbar.toolbarHeight + keys.keysHeight))
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        // Commit before Android dispatches the next finger, even when it lands on the strip.
+        if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) keys.flushRollover()
+        return super.dispatchTouchEvent(event)
     }
 
     override fun showPage(page: KeyboardPage) {
+        lastPage = page
         keys.showPage(page)
         // What TalkBack names the keyboard as it appears, as Gboard's "English (US) (QWERTY)".
         val title = context.getString(R.string.keyboard_pane, page.language.label)
@@ -97,26 +110,25 @@ internal class KeyboardView(context: Context, private val ime: HexKeyboard) : Li
         ime.engine.stopSearch()
         keys.cancelGestures(); ime.engine.pause()
         toolbar.visibility = GONE; keys.visibility = GONE; emoji.visibility = VISIBLE
-        setBackgroundColor(context.getColor(R.color.kb_emoji_background))
+        setBackgroundColor(context.keyColor(R.color.kb_emoji_background))
         emoji.open()
     }
     fun closeEmoji() {
         if (emoji.visibility != VISIBLE) return
         emoji.visibility = GONE; toolbar.visibility = VISIBLE; keys.visibility = VISIBLE
-        setBackgroundColor(context.getColor(R.color.kb_background))
+        setBackgroundColor(context.keyColor(R.color.kb_background))
         ime.engine.configureTyping(keepWord = true)
     }
     /** The emoji search, from the panel: its bar and results over the keys, which type into it. */
     private fun openSearch() {
         emoji.visibility = GONE; keys.visibility = VISIBLE
-        setBackgroundColor(context.getColor(R.color.kb_background))
+        setBackgroundColor(context.keyColor(R.color.kb_background))
         ime.engine.configureTyping(keepWord = true)
         ime.engine.startSearch()
     }
     /** The menu takes the toolbar's and the keys' place at their height, so the editor doesn't move. */
     private fun openMenu() {
         keys.cancelGestures(); toolbar.cancelGestures(); ime.engine.pause()
-        menu.layoutParams = menu.layoutParams.apply { height = toolbar.height + keys.height }
         toolbar.visibility = GONE; keys.visibility = GONE; menu.visibility = VISIBLE
         menu.open()
     }
@@ -129,7 +141,6 @@ internal class KeyboardView(context: Context, private val ime: HexKeyboard) : Li
     private fun openClipboard() {
         ime.engine.stopSearch()
         keys.cancelGestures(); ime.engine.pause()
-        clipboard.layoutParams = clipboard.layoutParams.apply { height = toolbar.toolbarHeight + keys.height }
         menu.visibility = GONE; toolbar.visibility = GONE; keys.visibility = GONE; clipboard.visibility = VISIBLE
         clipboard.open()
     }
@@ -152,6 +163,7 @@ internal class KeyboardView(context: Context, private val ime: HexKeyboard) : Li
     }
     fun dictation(phase: DictationPhase) {
         cue(this.phase, phase); this.phase = phase
+        keepScreenOn = phase != DictationPhase.Idle // Nobody touches the screen while talking, so it would time out.
         if (phase != DictationPhase.Idle) { ime.engine.stopSearch(); closeEmoji(); closeMenu(); closeClipboard() }
         toolbar.dictation(phase)
     }
@@ -172,7 +184,12 @@ internal class KeyboardView(context: Context, private val ime: HexKeyboard) : Li
     fun note(text: String) = toolbar.note(text)
     /** The fix button was turned on or off in Settings. */
     fun fixChanged() = toolbar.update()
-    fun numberRowChanged() = keys.numberRowChanged()
+    fun keySettingsChanged() {
+        keys.settingsChanged()
+        val target = toolbar.toolbarHeight + keys.keysHeight
+        if (emoji.layoutParams.height == target) return
+        for (panel in listOf(emoji, menu, clipboard)) panel.layoutParams = panel.layoutParams.apply { height = target }
+    }
     /** The keyboard came up in a field. */
     fun shown() { ime.engine.stopSearch(); closeEmoji(); closeMenu(); closeClipboard(); toolbar.update() }
     fun cancelGestures() { toolbar.cancelGestures(); keys.cancelGestures() }

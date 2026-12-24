@@ -46,16 +46,18 @@ internal class DeleteRepeat {
 
 /** Selects whole words back from the cursor while a delete slide runs. Words are what Option-Delete
  * takes on a Mac: the spaces and punctuation before the cursor go with the word in front of them. */
-internal class DeleteSlide(private val target: KeyboardTextTarget, private val cursor: Int, before: String) {
+internal class DeleteSlide(private val target: KeyboardTextTarget, cursor: Int, before: String) {
+    private val cursor = maxOf(cursor, before.length)
     private val lengths = wordLengths(before)
     var words = 0
         private set
 
-    fun select(count: Int) {
+    fun select(count: Int): Boolean {
         val next = count.coerceIn(0, lengths.size)
-        if (next == words) return
+        if (next == words) return false
         words = next
         target.setSelection(if (next == 0) cursor else cursor - lengths[next - 1], cursor)
+        return true
     }
 
     companion object {

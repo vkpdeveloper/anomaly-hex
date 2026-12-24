@@ -16,6 +16,15 @@ class ClipHistoryTest {
     private fun ClipHistory.texts(now: Long) = list(now).map { (it.content as ClipContent.Text).text }
     private val month = ClipKeep.Month.ms!!
 
+    @Test fun privateEditorsProtectCopiesEvenWhenTheKeyboardIsHidden() {
+        val noLearning = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        assertFalse(ClipHistory.canKeep(false, true, false, noLearning))
+        assertFalse(ClipHistory.canKeep(false, true, true, 0))
+        assertFalse(ClipHistory.canKeep(true, false, false, 0))
+        assertTrue(ClipHistory.canKeep(false, false, true, noLearning))
+        assertTrue(ClipHistory.canKeep(false, true, false, 0))
+    }
+
     @Test fun anUnpinnedClipStaysThirtyDaysUnlessSettingsSaysOtherwise() {
         val h = ClipHistory()
         h.add(text("code 4821"), at = 0)

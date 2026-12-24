@@ -76,6 +76,46 @@ class StripTimingTest {
     }
 
 
+    @Test fun omittedApostrophesLeaveRealWordsAlone() {
+        val k = Keyboard()
+        k.keys("thatll work well ")
+        assertEquals("that'll work well ", k.ed.text)
+    }
+
+    @Test fun symbolsCanFinishOrContinueTheSameWord() {
+        val k = Keyboard()
+        k.keys("teh")
+        k.engine.mode()
+        k.engine.type("?")
+        assertEquals("the?", k.ed.text)
+
+        val j = Keyboard()
+        j.keys("dln")
+        j.engine.mode()
+        j.engine.type("'")
+        j.ed.report()
+        j.engine.mode()
+        j.keys("t ")
+        assertEquals("don't ", j.ed.text)
+    }
+
+    @Test fun aCompletionGoesBeforeTextTheEditorAdded() {
+        val k = Keyboard()
+        k.keys("teh")
+        k.ed.text += "rest"
+        k.engine.pickSuggestion("the")
+        assertEquals("the rest", k.ed.text)
+    }
+
+    @Test fun nearWordsCanBePickedWithAutocorrectOff() {
+        val k = Keyboard()
+        k.prefs.autocorrect = false
+        k.keys("wprld")
+        assertTrue(k.strip.toString(), k.strip.any { it.text == "world" && it.kind == Suggestion.Kind.Word })
+        k.keys(" ")
+        assertEquals("wprld ", k.ed.text)
+    }
+
     private enum class Model { None, Waits, AtOnce }
 
     /** An editor that tells the engine of each change once the key's work is done, as Android does. */

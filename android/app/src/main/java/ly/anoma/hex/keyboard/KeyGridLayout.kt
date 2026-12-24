@@ -10,7 +10,7 @@ import kotlin.math.roundToInt
  * target reaches the middle of the gaps around it and the edges, and its padding places the keycap. */
 internal class KeyGridLayout(context: Context, private val cells: Float, private val rows: Int, private val side: Float,
                              private val gap: Float, private val insetTop: Int, private val insetBottom: Int) : ViewGroup(context) {
-    private class Span(val row: Int, val rowSpan: Int, val start: Float, val width: Float) : LayoutParams(MATCH_PARENT, MATCH_PARENT)
+    private class Span(val row: Int, val rowSpan: Int, val start: Float, val columns: Float) : LayoutParams(MATCH_PARENT, MATCH_PARENT)
 
     fun add(view: View, row: Int, start: Float, width: Float, rowSpan: Int = 1) {
         addView(view, Span(row, rowSpan, start, width)); edgesWidth = -1
@@ -35,9 +35,9 @@ internal class KeyGridLayout(context: Context, private val cells: Float, private
         for (i in 0 until childCount) {
             val child = getChildAt(i)
             val span = child.layoutParams as Span
-            val left = edge(span.start, cell, width); val right = edge(span.start + span.width, cell, width)
+            val left = edge(span.start, cell, width); val right = edge(span.start + span.columns, cell, width)
             val capLeft = (side + span.start * cell + gap / 2).roundToInt()
-            val capRight = (side + (span.start + span.width) * cell - gap / 2).roundToInt()
+            val capRight = (side + (span.start + span.columns) * cell - gap / 2).roundToInt()
             targetLeft[i] = left; targetRight[i] = right
             child.setPadding(capLeft - left, insetTop, right - capRight, insetBottom)
         }
@@ -48,20 +48,19 @@ internal class KeyGridLayout(context: Context, private val cells: Float, private
         val height = MeasureSpec.getSize(heightMeasureSpec)
         setMeasuredDimension(width, height)
         edges(width)
-        val row = height / rows
         for (i in 0 until childCount) {
             val span = getChildAt(i).layoutParams as Span
             getChildAt(i).measure(MeasureSpec.makeMeasureSpec(targetRight[i] - targetLeft[i], MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(row * span.rowSpan, MeasureSpec.EXACTLY))
+                MeasureSpec.makeMeasureSpec((span.row + span.rowSpan) * height / rows - span.row * height / rows, MeasureSpec.EXACTLY))
         }
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         edges(r - l)
-        val row = (b - t) / rows
+        val height = b - t
         for (i in 0 until childCount) {
             val span = getChildAt(i).layoutParams as Span
-            getChildAt(i).layout(targetLeft[i], span.row * row, targetRight[i], (span.row + span.rowSpan) * row)
+            getChildAt(i).layout(targetLeft[i], span.row * height / rows, targetRight[i], (span.row + span.rowSpan) * height / rows)
         }
     }
 }

@@ -14,6 +14,7 @@ india"), then the English keywords and the Hinglish (hi_Latn) name and keywords,
 separated by spaces, each once. Hinglish words that are also in the English annotations add nothing
 and are left out; so are joining words such as "with", "of", "wala" and "ke".
 """
+from pathlib import Path
 import html
 import re
 import sys
@@ -58,6 +59,12 @@ def main(cldr, emoji_txt, output):
     en_names, en_keywords = sources["en"]
     hi_names, hi_keywords = sources["hi_Latn"]
     english = {w for text in list(en_names.values()) + list(en_keywords.values()) for w in words(text)}
+    # Append search aliases after the original words, without changing names or panel order.
+    extra = {}
+    for line in Path(__file__).with_name("emoji-search-extra.tsv").read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith("#"):
+            emoji, aliases = line.split("\t")
+            extra[emoji] = words(aliases)
     lines = []
     for emoji in order:
         key = emoji.replace("️", "")
@@ -67,7 +74,7 @@ def main(cldr, emoji_txt, output):
         named = list(dict.fromkeys(words(name)))
         rest = words(en_keywords.get(key, "")) + [w for w in words(hi_names.get(key, "") + " " + hi_keywords.get(key, ""))
                                                    if w not in english]
-        rest = [w for w in dict.fromkeys(rest) if w not in named]
+        rest = [w for w in dict.fromkeys(rest + extra.get(emoji, [])) if w not in named]
         lines.append(f"{emoji}\t{' '.join(named)}\t{' '.join(rest)}")
     with open(output, "w", encoding="utf-8") as out:
         out.write("# Emoji search names: Unicode CLDR 46 annotations (en, hi_Latn), © Unicode, Inc., Unicode License v3.\n")

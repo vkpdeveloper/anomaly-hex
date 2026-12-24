@@ -670,6 +670,22 @@ en	fb	abbrev		facebook
 en	wa	abbrev		whatsapp
 en	tg	abbrev		telegram
 en	yt	abbrev		youtube
+en	monday	calendar		Monday
+en	tuesday	calendar		Tuesday
+en	wednesday	calendar		Wednesday
+en	thursday	calendar		Thursday
+en	friday	calendar		Friday
+en	saturday	calendar		Saturday
+en	sunday	calendar		Sunday
+en	january	calendar		January
+en	february	calendar		February
+en	april	calendar		April
+en	june	calendar		June
+en	july	calendar		July
+en	september	calendar		September
+en	october	calendar		October
+en	november	calendar		November
+en	december	calendar		December
 hien	hai	slang	h,hain,he	is, are, there is
 hien	nahi	slang	nhi,nahin,nai,nahee	no, not
 hien	kya	slang	kia,kyaa	what

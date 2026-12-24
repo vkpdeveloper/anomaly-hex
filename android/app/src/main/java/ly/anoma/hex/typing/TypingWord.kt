@@ -563,7 +563,8 @@ internal class TypingWord(val decoder: SpatialDecoder, val spatial: Boolean) {
         if (!allCaps && '\'' !in token) ContextWords.choice(model, token, previousText, null, sentenceStart)
             ?.takeUnless(::blocked)?.let { return it }
         if (model.spelling == "en") {
-            englishFixes[lower]?.takeUnless(::blocked)?.let { return if (allCaps) {
+            val fix = englishFixes[lower] ?: if (model.language == "en") englishContractions[lower] else null
+            fix?.takeUnless(::blocked)?.let { return if (allCaps) {
                 if (token.length >= 3) it.uppercase() else null
             } else cased(it) }
         }
@@ -745,7 +746,7 @@ internal class TypingWord(val decoder: SpatialDecoder, val spatial: Boolean) {
             return before.substring(start).takeIf { it.first().isLetter() }
         }
         /** Marks that close a word and correct it as space does. */
-        fun endsWord(c: Char) = c in ",.!?;:)\""
+        fun endsWord(c: Char) = c in ",.!?;:)\"”"
         // A period after these makes an abbreviation ("approx.", "etc."), never a typo.
         private val abbreviations = ("approx appt apt assn asst ave blvd cf co corp dept dr eg est etc fig govt ie inc jr lb " +
             "lbs ltd misc mr mrs ms mt no nr oz pp prof pt rd sr st vol vs wk yr").split(' ').toSet()

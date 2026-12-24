@@ -24,7 +24,7 @@ internal class ClipResults(context: Context, private val paste: (String) -> Unit
     }
     private val density = resources.displayMetrics.density
     private fun px(value: Float) = (value * density).roundToInt()
-    private fun color(id: Int) = context.getColor(id)
+    private fun color(id: Int) = context.keyColor(id)
     private val row = LinearLayout(context)
     private val scroll = HorizontalScrollView(context)
     private val none = TextView(context)

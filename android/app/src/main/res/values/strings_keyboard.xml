@@ -74,4 +74,8 @@
     <string name="keyboard_paste_image">Paste image</string>
     <string name="keyboard_add_photo">Add photo</string>
     <string name="keyboard_image_copied">Image copied. This field can\'t take images</string>
+    <string name="emoji_pin">Pin emoji</string>
+    <string name="emoji_unpin">Unpin emoji</string>
+    <string name="keyboard_confirm_clear">Clear unpinned clips?</string>
+    <string name="keyboard_cancel_clear">Cancel clear</string>
 </resources>

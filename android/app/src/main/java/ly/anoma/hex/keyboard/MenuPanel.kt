@@ -31,7 +31,7 @@ internal class MenuPanel(
     }
     private val density = resources.displayMetrics.density
     private fun px(value: Float) = (value * density).roundToInt()
-    private fun color(id: Int) = context.getColor(id)
+    private fun color(id: Int) = context.keyColor(id)
     private val tiles = LinearLayout(context)
 
     init {
